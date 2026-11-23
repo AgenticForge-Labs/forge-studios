@@ -79,7 +79,7 @@ _PROFILES = {
         ),
         video=VideoGenerationProfile(
             provider="fal",
-            model="fal-ai/ltx-2.3/image-to-video/fast",
+            model="heygen/heygen-video/image-to-video",
             resolution="1080p",
         ),
     ),

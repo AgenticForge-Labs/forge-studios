@@ -1,10 +1,19 @@
 from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import Any
+
 from .animator import AnimatorService, assert_generation_preflight
+from .clip_qa import (
+    DEFAULT_CLIP_QA_MODEL,
+    evaluate_generated_clip,
+    record_clip_qa_result,
+)
 from .contracts import EpisodePackage
 from .frame_plan import FramePlanError, predecessor_for, validate_frame_plans
 from .package_ops import approve_asset, bind_inherited_start_frame
 from .telemetry import TelemetrySink
+
 
 @dataclass
 class WorkItem:
@@ -21,6 +30,10 @@ class AutonomyPolicy:
     auto_approve_clips: bool = False
     allow_generated_video: bool = False
     max_actions: int = 100
+    qa_clips: bool = False
+    qa_strict: bool = False
+    qa_model: str | None = None
+    qa_max_retries: int = 0
 
 @dataclass
 class DirectorResult:
@@ -113,8 +126,10 @@ class DirectorService:
         animator: AnimatorService,
         *,
         telemetry: TelemetrySink|None=None,
+        clip_qa_evaluator: Any=None,
     ):
         self.animator=animator; self.telemetry=telemetry or TelemetrySink()
+        self.clip_qa_evaluator=clip_qa_evaluator
 
     def run_until_blocked(self, package: EpisodePackage, policy: AutonomyPolicy|None=None) -> DirectorResult:
         try:
@@ -142,10 +157,56 @@ class DirectorService:
                 approve_asset(package,item.shot_id,'end_frame',shot.end_frame_asset_ids[-1],self.telemetry); completed += 1; continue
             if item.action=='generate_video':
                 if not policy.allow_generated_video: return DirectorResult('permission_required',completed,item)
-                self.animator.generate(package,item.shot_id,role='video'); completed += 1; continue
+                assets=self.animator.generate(package,item.shot_id,role='video'); completed += 1
+                if policy.qa_clips and assets:
+                    qa_model=policy.qa_model or DEFAULT_CLIP_QA_MODEL
+                    max_retries=max(0,int(policy.qa_max_retries))
+                    for attempt in range(max_retries+1):
+                        clip_asset=assets[-1]
+                        qa_result=evaluate_generated_clip(
+                            package,
+                            shot,
+                            clip_asset.uri,
+                            model=qa_model,
+                            evaluator=self.clip_qa_evaluator,
+                        )
+                        record_clip_qa_result(package,item.shot_id,clip_asset.asset_id,qa_result)
+                        self.telemetry.emit(
+                            'clip.qa',
+                            production_id=package.production_id,
+                            episode_id=package.episode_id,
+                            shot_id=item.shot_id,
+                            asset_id=clip_asset.asset_id,
+                            attempt=attempt+1,
+                            passed=qa_result['passed'],
+                            flagged=qa_result['flagged'],
+                            flagged_criteria=qa_result['flagged_criteria'],
+                        )
+                        if not qa_result['flagged'] or attempt >= max_retries or completed >= policy.max_actions:
+                            break
+                        assets=self.animator.generate(package,item.shot_id,role='video'); completed += 1
+                continue
             if item.action=='review_clip':
+                latest_id=shot.candidate_clip_asset_ids[-1]
+                latest_asset=package.find_asset(latest_id)
+                if policy.qa_clips and policy.qa_strict and latest_asset.metadata.get('clip_qa_flagged'):
+                    qa_info=latest_asset.metadata.get('clip_qa') or {}
+                    flagged_list=qa_info.get('flagged_criteria') or []
+                    detail=', '.join(str(c) for c in flagged_list) if flagged_list else 'clip QA failed'
+                    return DirectorResult(
+                        'awaiting_review',
+                        completed,
+                        WorkItem(
+                            item.shot_id,
+                            'review_clip',
+                            f"Clip QA flagged criteria: {detail}",
+                            item.depends_on,
+                            item.predecessor_shot_id,
+                            latest_id,
+                        ),
+                    )
                 if not policy.auto_approve_clips: return DirectorResult('awaiting_review',completed,item)
-                approve_asset(package,item.shot_id,'clip',shot.candidate_clip_asset_ids[-1],self.telemetry); completed += 1; continue
+                approve_asset(package,item.shot_id,'clip',latest_id,self.telemetry); completed += 1; continue
             return DirectorResult('blocked',completed,item)
         work=plan_work(package)
         return DirectorResult('action_limit',completed,work[0] if work else None)

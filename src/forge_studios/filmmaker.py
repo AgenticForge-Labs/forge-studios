@@ -6,6 +6,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from .contracts import EpisodePackage
 from .telemetry import TelemetrySink
@@ -18,37 +19,56 @@ _IMAGE_KINDS = {'storyboard_image', 'start_frame', 'end_frame', 'generated_image
 @dataclass(frozen=True)
 class EndCardRenderSpec:
     main_logo: Path
-    secondary_logo: Path
+    secondary_logo: Path | None = None
+    layout: Literal['centered_stack', 'corner_brand'] = 'centered_stack'
     duration_seconds: float = 3.0
     fade_seconds: float = 0.35
-    main_width_fraction: float = 0.58
-    secondary_width_fraction: float = 0.16
+    main_width_fraction: float = 0.54
+    main_max_height_fraction: float = 0.30
+    secondary_width_fraction: float = 0.28
+    secondary_max_height_fraction: float = 0.185
     margin_fraction: float = 0.04
     zoom_start: float = 0.96
     zoom_end: float = 1.06
     background: str = 'black'
     episode_label: str | None = None
     episode_title: str | None = None
+    website_text: str | None = None
+    urls: tuple[str, ...] = ()
+    url_separator: str = '   |   '
     copyright_text: str | None = None
     font_file: Path | None = None
 
+    def resolved_website_text(self) -> str | None:
+        if self.website_text and self.website_text.strip():
+            return self.website_text.strip()
+        cleaned = [str(item).strip() for item in self.urls if str(item).strip()]
+        if cleaned:
+            return self.url_separator.join(cleaned)
+        return None
+
     def validate(self) -> None:
+        if self.layout not in {'centered_stack', 'corner_brand'}:
+            raise ValueError(f'unsupported end-card layout: {self.layout!r}')
         if self.duration_seconds <= 0:
             raise ValueError('end-card duration_seconds must be positive')
         if self.fade_seconds < 0 or self.fade_seconds * 2 > self.duration_seconds:
             raise ValueError('end-card fade_seconds must be non-negative and no more than half the duration')
         for name, value in (
             ('main_width_fraction', self.main_width_fraction),
+            ('main_max_height_fraction', self.main_max_height_fraction),
             ('secondary_width_fraction', self.secondary_width_fraction),
+            ('secondary_max_height_fraction', self.secondary_max_height_fraction),
             ('margin_fraction', self.margin_fraction),
         ):
             if value <= 0 or value >= 1:
                 raise ValueError(f'end-card {name} must be between 0 and 1')
         if self.zoom_start <= 0 or self.zoom_end <= 0:
             raise ValueError('end-card zoom values must be positive')
-        for logo in (self.main_logo, self.secondary_logo):
-            if not Path(logo).is_file():
-                raise FileNotFoundError(logo)
+        if not Path(self.main_logo).is_file():
+            raise FileNotFoundError(self.main_logo)
+        if self.secondary_logo is not None and not Path(self.secondary_logo).is_file():
+            raise FileNotFoundError(self.secondary_logo)
 
 
 def resolve_final_media(package: EpisodePackage, *, ffprobe: str = "ffprobe") -> list[dict]:
@@ -278,10 +298,16 @@ def _end_card_command(
     margin_y=max(1,round(height*spec.margin_fraction))
     fade=min(spec.fade_seconds,duration/2)
     fade_out_start=max(0.0,duration-fade)
+    centered_stack = spec.layout == 'centered_stack'
     has_episode_text = bool((spec.episode_label or '').strip() or (spec.episode_title or '').strip())
-    max_main_height = max(1, round(height * (0.44 if has_episode_text else 0.62)))
-    max_secondary_height = max(1, round(height * 0.13))
-    main_y = f'{round(height * 0.31)}-h/2' if has_episode_text else '(H-h)/2'
+    if centered_stack:
+        max_main_height = max(1, round(height * spec.main_max_height_fraction))
+        max_secondary_height = max(1, round(height * spec.secondary_max_height_fraction))
+        main_y = f'{round(height * 0.19)}-h/2'
+    else:
+        max_main_height = max(1, round(height * (0.44 if has_episode_text else 0.62)))
+        max_secondary_height = max(1, round(height * 0.13))
+        main_y = f'{round(height * 0.31)}-h/2' if has_episode_text else '(H-h)/2'
     scale_max = max(spec.zoom_start, spec.zoom_end)
     scale_min = min(spec.zoom_start, spec.zoom_end)
     if abs(scale_max - scale_min) < 1e-6:
@@ -317,12 +343,30 @@ def _end_card_command(
             f"scale=w={box_w}:h={box_h}:flags=lanczos,format=rgba[main];"
         )
         main_input = ['-i',str(spec.main_logo)]
-    chain = (
-        f"{main_filter}"
-        f"[2:v]format=rgba,scale=w={secondary_width}:h={max_secondary_height}:force_original_aspect_ratio=decrease:flags=lanczos[brand];"
-        f"[0:v][main]overlay=x='(W-w)/2':y='{main_y}':shortest=1[tmp];"
-        f"[tmp][brand]overlay=x='W-w-{margin_x}':y='H-h-{margin_y}':shortest=1"
-    )
+
+    secondary_input: list[str] = []
+    audio_idx = 2
+    if spec.secondary_logo is not None:
+        secondary_input = ['-loop','1','-framerate',str(fps),'-i',str(spec.secondary_logo)]
+        audio_idx = 3
+        if centered_stack:
+            secondary_x = "'(W-w)/2'"
+            secondary_y = f"'{round(height * 0.635)}-h/2'"
+        else:
+            secondary_x = f"'W-w-{margin_x}'"
+            secondary_y = f"'H-h-{margin_y}'"
+        chain = (
+            f"{main_filter}"
+            f"[2:v]format=rgba,scale=w={secondary_width}:h={max_secondary_height}:force_original_aspect_ratio=decrease:flags=lanczos[brand];"
+            f"[0:v][main]overlay=x='(W-w)/2':y='{main_y}':shortest=1[tmp];"
+            f"[tmp][brand]overlay=x={secondary_x}:y={secondary_y}:shortest=1"
+        )
+    else:
+        chain = (
+            f"{main_filter}"
+            f"[0:v][main]overlay=x='(W-w)/2':y='{main_y}':shortest=1"
+        )
+
     font_path = _resolve_end_card_font(spec.font_file)
     bold_font_path = Path('/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf')
     if spec.font_file is not None or not bold_font_path.is_file():
@@ -332,37 +376,74 @@ def _end_card_command(
     draw_filters: list[str] = []
     label = (spec.episode_label or '').strip()
     title = (spec.episode_title or '').strip()
+    website_line = (spec.resolved_website_text() or '').strip()
     copyright_line = (spec.copyright_text or '').strip()
-    if label:
-        label_size = max(14, round(height * 0.025))
-        label_y = round(height * 0.60)
-        draw_filters.append(
-            f"drawtext={font_opt}text='{_escape_drawtext_text(label)}':"
-            f"fontsize={label_size}:fontcolor=0xC8B89A:x='(w-text_w)/2':y={label_y}"
-        )
-    if title:
-        title_size = max(22, round(height * 0.048))
-        title_y = round(height * (0.655 if label else 0.61))
-        draw_filters.append(
-            f"drawtext={bold_opt}text='{_escape_drawtext_text(title)}':"
-            f"fontsize={title_size}:fontcolor=0xF5F3EE:x='(w-text_w)/2':y={title_y}"
-        )
-    if copyright_line:
-        copy_size = max(12, round(height * 0.020))
-        draw_filters.append(
-            f"drawtext={font_opt}text='{_escape_drawtext_text(copyright_line)}':"
-            f"fontsize={copy_size}:fontcolor=0x9A9A9A:x={margin_x}:y=h-text_h-{margin_y}"
-        )
+    if centered_stack:
+        if label:
+            label_size = max(14, round(height * 0.036))
+            label_y = round(height * 0.375)
+            draw_filters.append(
+                f"drawtext={font_opt}text='{_escape_drawtext_text(label)}':"
+                f"fontsize={label_size}:fontcolor=0xD4C29E:x='(w-text_w)/2':y={label_y}"
+            )
+        if title:
+            title_size = max(20, round(height * 0.066))
+            title_y = round(height * 0.425)
+            draw_filters.append(
+                f"drawtext={bold_opt}text='{_escape_drawtext_text(title)}':"
+                f"fontsize={title_size}:fontcolor=0xF7F5F0:x='(w-text_w)/2':y={title_y}"
+            )
+        if website_line:
+            website_size = max(14, round(height * 0.034))
+            website_y = round(height * 0.765)
+            draw_filters.append(
+                f"drawtext={bold_opt}text='{_escape_drawtext_text(website_line)}':"
+                f"fontsize={website_size}:fontcolor=0xEFECE6:x='(w-text_w)/2':y={website_y}"
+            )
+        if copyright_line:
+            copy_size = max(12, round(height * 0.025))
+            copy_y = round(height * (0.818 if website_line else 0.765))
+            draw_filters.append(
+                f"drawtext={font_opt}text='{_escape_drawtext_text(copyright_line)}':"
+                f"fontsize={copy_size}:fontcolor=0xB2AEA6:x='(w-text_w)/2':y={copy_y}"
+            )
+    else:
+        if label:
+            label_size = max(14, round(height * 0.025))
+            label_y = round(height * 0.60)
+            draw_filters.append(
+                f"drawtext={font_opt}text='{_escape_drawtext_text(label)}':"
+                f"fontsize={label_size}:fontcolor=0xC8B89A:x='(w-text_w)/2':y={label_y}"
+            )
+        if title:
+            title_size = max(22, round(height * 0.048))
+            title_y = round(height * (0.655 if label else 0.61))
+            draw_filters.append(
+                f"drawtext={bold_opt}text='{_escape_drawtext_text(title)}':"
+                f"fontsize={title_size}:fontcolor=0xF5F3EE:x='(w-text_w)/2':y={title_y}"
+            )
+        if website_line:
+            website_size = max(12, round(height * 0.022))
+            draw_filters.append(
+                f"drawtext={bold_opt}text='{_escape_drawtext_text(website_line)}':"
+                f"fontsize={website_size}:fontcolor=0xEFECE6:x={margin_x}:y=h-text_h-{margin_y * 2}"
+            )
+        if copyright_line:
+            copy_size = max(12, round(height * 0.020))
+            draw_filters.append(
+                f"drawtext={font_opt}text='{_escape_drawtext_text(copyright_line)}':"
+                f"fontsize={copy_size}:fontcolor=0x9A9A9A:x={margin_x}:y=h-text_h-{margin_y}"
+            )
     text_stage = (',' + ','.join(draw_filters)) if draw_filters else ''
     filters = f"{chain}{text_stage},fade=t=in:st=0:d={fade:g},fade=t=out:st={fade_out_start:g}:d={fade:g}[v]"
     return [
         ffmpeg,'-nostdin','-y',
         '-f','lavfi','-i',f'color=c={spec.background}:s={width}x{height}:r={fps}:d={duration:g}',
         *main_input,
-        '-loop','1','-framerate',str(fps),'-i',str(spec.secondary_logo),
+        *secondary_input,
         '-f','lavfi','-i',_SILENT_AUDIO,
         '-filter_complex',filters,
-        '-map','[v]','-map','3:a:0',
+        '-map','[v]','-map',f'{audio_idx}:a:0',
         '-t',f'{duration:g}','-r',str(fps),
         '-c:v','libx264','-crf','16','-pix_fmt','yuv420p',
         '-c:a','aac','-ar','48000','-ac','2','-shortest',

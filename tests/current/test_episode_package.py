@@ -169,7 +169,7 @@ def test_fal_kling_prompt_limit_fails_before_provider_call():
 def test_fal_ltx_fast_video_prompt_limit_fails_before_provider_call():
     import pytest
 
-    provider = FalProvider(mode="normal")
+    provider = FalProvider(mode="normal", video_model="fal-ai/ltx-2.3/image-to-video/fast")
     request = MediaRequest(
         kind="video", shot_id="one", role="video", prompt="x" * 5001,
         duration_seconds=20,
@@ -180,7 +180,7 @@ def test_fal_ltx_fast_video_prompt_limit_fails_before_provider_call():
 
 
 def test_fal_ltx_fast_duration_uses_numeric_provider_field():
-    provider = FalProvider(mode="normal")
+    provider = FalProvider(mode="normal", video_model="fal-ai/ltx-2.3/image-to-video/fast")
     request = MediaRequest(
         kind="video", shot_id="one", role="video", prompt="A short action.",
         duration_seconds=20,
