@@ -255,8 +255,9 @@ Forge Studios remains authoritative for generation attempts, review decisions, g
 asset lineage, render/edit events, and deterministic provider request construction.
 
 The local `.agenticforge/telemetry.jsonl` remains the complete Studios event record.
-When `AGENTICFORGE_EVIDENCE_TOKEN` is configured, the same event is mirrored
-best-effort into Platform `af_events` with stable production lineage. Repeated prompt
+When `PLATFORM_DATABASE_URL` and `PLATFORM_ORGANIZATION_ID` are configured, the same
+event is mirrored best-effort by a direct Postgres insert into Platform `af_events`
+with stable production lineage. Repeated prompt
 strings are stored once as content-addressed `forge-studios/provider_prompt` evidence
 and central events carry pointers instead of duplicated prompt bodies.
 
