@@ -112,16 +112,28 @@ def mix_program_audio(
                 f"measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}:"
                 f"offset={measured['target_offset']}"
             )
-        _ffmpeg([
-            ffmpeg, "-nostdin", "-v", "error", "-i", str(picture), "-i", str(mixed),
-            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-            "-af", loudness_filter, "-c:a", "aac", "-b:a", "192k", "-ar", str(_RATE),
-            str(encoded),
-        ])
+        def encode(audio_filter: str) -> None:
+            _ffmpeg([
+                ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(picture), "-i", str(mixed),
+                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                "-af", audio_filter, "-c:a", "aac", "-b:a", "192k", "-ar", str(_RATE),
+                "-movflags", "+faststart", str(encoded),
+            ])
+
+        encode(loudness_filter)
         if verification_target is not None:
             measured = _measure(ffmpeg, encoded, verification_target)
             integrated = float(measured["input_i"])
             peak = float(measured["input_tp"])
+            # A small AAC reconstruction overshoot can be corrected without
+            # violating the loudness target. Verify the re-encode as well.
+            if math.isfinite(integrated) and math.isfinite(peak) and peak > master.true_peak_dbtp:
+                attenuation = peak - master.true_peak_dbtp + 0.2
+                if integrated - attenuation >= master.integrated_lufs - 0.5:
+                    encode(f"{loudness_filter},volume=-{attenuation:.4f}dB")
+                    measured = _measure(ffmpeg, encoded, verification_target)
+                    integrated = float(measured["input_i"])
+                    peak = float(measured["input_tp"])
             if (
                 not math.isfinite(integrated) or not math.isfinite(peak)
                 or abs(integrated - master.integrated_lufs) > 0.5 or peak > master.true_peak_dbtp
