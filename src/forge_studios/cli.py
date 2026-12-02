@@ -1,15 +1,17 @@
 from __future__ import annotations
 import argparse,getpass,json,webbrowser
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from .animator import AnimatorService, assert_generation_preflight
 from .asset_resolution import bind_missing_references,discover_asset_sources
 from .continuity import extract_boundary_frames
 from .director import AutonomyPolicy,DirectorService,plan_work
 from .filmmaker import parse_resolution,render,write_edit_plan
-from .finishing import discover_finishing_profile,finish_episode,finishing_profile_from_package,load_finishing_profile,score_video
+from .finishing import FinishingProfile,discover_finishing_profile,finish_episode,finishing_profile_from_package,load_finishing_profile,score_video
 from .frame_plan import validate_frame_plans
 from .io import load_package,save_json
 from .mlt_backend import render_timeline
+from .narration import acquire_take,review_take
 from .package_ops import add_reference,approve_asset,bind_inherited_start_frame,register_asset,reject_asset,remove_reference,set_frame_plan,set_prompt
 from .providers import FalProvider,MockProvider
 from .local_config import LocalSecretStore
@@ -212,15 +214,66 @@ def _music_args(parser):
     parser.add_argument('--music-out',help='path for the generated music stem')
     parser.add_argument('--provider-timeout',type=float,default=None,help='maximum seconds to wait for the Sonilo request')
     parser.add_argument('--provider-poll-interval',type=float,default=5.0,help='seconds between Sonilo status updates')
+def _narrate(args):
+    from fcntl import LOCK_EX, flock
+
+    path = Path(args.package).resolve()
+    with path.with_name(f".{path.name}.narration.lock").open("a") as lock:
+        flock(lock, LOCK_EX)
+        package = load_package(path)
+        sink = TelemetrySink(args.telemetry)
+        with TemporaryDirectory(prefix=".narration-", dir=path.parent) as temp:
+            checkpoint = Path(temp) / path.name
+
+            def save():
+                save_json(checkpoint, package)
+                checkpoint.chmod(path.stat().st_mode & 0o777)
+                checkpoint.replace(path)
+
+            if args.approve or args.reject:
+                asset = review_take(package, args.approve or args.reject, approve=bool(args.approve), package_path=path)
+                save()
+                sink.emit(
+                    "narration.take_reviewed", production_id=package.production_id,
+                    episode_id=package.episode_id, show_id=package.show_id,
+                    asset_id=asset.asset_id, line_id=asset.metadata["line_id"], status=asset.status,
+                )
+                print(json.dumps({"asset_id": asset.asset_id, "status": asset.status}))
+                return
+            lines = [line for line in package.narration if not args.line_id or line.line_id == args.line_id]
+            if not lines:
+                raise ValueError(f"no narration lines found in {path}")
+            if args.sample_wav and len(lines) != 1:
+                raise ValueError("--sample-wav requires a single narration line; select it with --line-id")
+            sample = Path(args.sample_wav) if args.sample_wav else None
+            for line in lines:
+                asset, reused = acquire_take(
+                    package, line, package_path=path,
+                    output_dir=Path(args.output_dir) if args.output_dir else path.parent / "narration",
+                    provider=args.provider, confirm_paid=args.confirm_paid, sample_wav=sample, telemetry=sink,
+                )
+                if not reused:
+                    save()
+                print(json.dumps({
+                    "line_id": line.line_id, "asset_id": asset.asset_id, "status": asset.status,
+                    "duration_seconds": asset.metadata["duration_seconds"], "uri": asset.uri, "reused": reused,
+                }))
+
+
 def _render(args):
     p=load_package(args.package); out=args.out or _media_output_dir(args,p).parent/'masters'/'episode.mp4'; sink=TelemetrySink(args.telemetry)
     profile=_load_finishing(args, p)
     if profile is None:
         if args.music_mode not in (None,'none') or args.music_prompt or args.music_direction:
             raise ValueError('music finishing requires --finishing-profile or a discoverable show/finishing.yaml')
-        print(render(p,out,ffmpeg=args.ffmpeg,telemetry=sink,resolution=args.resolution,normalize_audio=not args.no_normalize_audio)); return
+        if not (p.narration or p.audio_master or args.music_wav):
+            print(render(p,out,ffmpeg=args.ffmpeg,telemetry=sink,resolution=args.resolution,normalize_audio=not args.no_normalize_audio)); return
+        profile = FinishingProfile(Path(args.package), "package", None, None)
+    if args.music_wav and (args.music_mode not in (None, "none") or args.music_prompt or args.music_direction):
+        raise ValueError("--music-wav supplies the score and cannot be combined with music generation")
     print(finish_episode(
         p,package_path=args.package,output=out,profile=profile,manifest_path=args.asset_manifest,asset_root=args.asset_root,
+        music_wav=Path(args.music_wav).expanduser().resolve() if args.music_wav else None,
         ffmpeg=args.ffmpeg,telemetry=sink,music_mode=args.music_mode,music_prompt=args.music_prompt,
         music_direction=args.music_direction,prompt_influence=args.prompt_influence,music_level=args.music_level,
         resolution=args.resolution,picture_lock_output=args.picture_lock_out,music_output=args.music_out,progress=print,
@@ -296,7 +349,19 @@ def build_parser():
     d=sub.add_parser('plan'); d.add_argument('--package',required=True); d.set_defaults(func=_plan)
     au=sub.add_parser('auto'); au.add_argument('--package',required=True); au.add_argument('--provider',choices=['mock','fal'],default='mock'); au.add_argument('--output-dir'); au.add_argument('--asset-root'); au.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); au.add_argument('--auto-approve-frames',action='store_true'); au.add_argument('--auto-approve-clips',action='store_true'); au.add_argument('--allow-video',action='store_true'); au.add_argument('--max-actions',type=int,default=100); au.set_defaults(func=_auto)
     ep=sub.add_parser('edit-plan'); ep.add_argument('--package',required=True); ep.add_argument('--out',required=True); ep.set_defaults(func=_edit_plan)
-    rr=sub.add_parser('render'); rr.add_argument('--package',required=True); rr.add_argument('--asset-manifest'); rr.add_argument('--asset-root'); rr.add_argument('--out'); rr.add_argument('--picture-lock-out'); rr.add_argument('--resolution',default='auto',type=_resolution_arg,help='auto: first video resolution; or WIDTHxHEIGHT to upscale/downscale with aspect-preserving padding'); rr.add_argument('--ffmpeg',default='ffmpeg'); rr.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); rr.add_argument('--no-normalize-audio',action='store_true',help='keep raw per-clip audio loudness without EBU R128 normalization'); _music_args(rr); rr.set_defaults(func=_render)
+    nn = sub.add_parser("narrate", help="generate or review measured narration WAV takes")
+    nn.add_argument("--package", required=True)
+    nn.add_argument("--line-id")
+    nn.add_argument("--provider", choices=["mock", "runtime", "sample"], default="mock")
+    nn.add_argument("--sample-wav")
+    nn.add_argument("--confirm-paid", action="store_true")
+    nn.add_argument("--output-dir")
+    nn.add_argument("--telemetry", default=".agenticforge/telemetry.jsonl")
+    review_take_args = nn.add_mutually_exclusive_group()
+    review_take_args.add_argument("--approve", metavar="ASSET_ID")
+    review_take_args.add_argument("--reject", metavar="ASSET_ID")
+    nn.set_defaults(func=_narrate)
+    rr=sub.add_parser('render'); rr.add_argument('--package',required=True); rr.add_argument('--asset-manifest'); rr.add_argument('--asset-root'); rr.add_argument('--out'); rr.add_argument('--picture-lock-out'); rr.add_argument('--resolution',default='auto',type=_resolution_arg,help='auto: first video resolution; or WIDTHxHEIGHT to upscale/downscale with aspect-preserving padding'); rr.add_argument('--ffmpeg',default='ffmpeg'); rr.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); rr.add_argument('--no-normalize-audio',action='store_true',help='keep raw per-clip audio loudness without EBU R128 normalization'); _music_args(rr); rr.add_argument('--music-wav',help='finished local WAV score'); rr.set_defaults(func=_render)
     sm=sub.add_parser('score-music'); sm.add_argument('--package',required=True); sm.add_argument('--video',required=True); sm.add_argument('--out',required=True); sm.add_argument('--ffmpeg',default='ffmpeg'); sm.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); _music_args(sm); sm.set_defaults(func=_score_music)
     sep=sub.add_parser('short-edit-plan'); sep.add_argument('--package',required=True); sep.add_argument('--short-id',required=True); sep.add_argument('--out',required=True); sep.set_defaults(func=_short_plan)
     rs=sub.add_parser('render-short'); rs.add_argument('--package',required=True); rs.add_argument('--asset-root'); rs.add_argument('--short-id',required=True); rs.add_argument('--out'); rs.add_argument('--ffmpeg',default='ffmpeg'); rs.add_argument('--width',type=int,default=1080); rs.add_argument('--height',type=int,default=1920); rs.add_argument('--fps',type=int,default=30); rs.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); rs.set_defaults(func=_render_short)

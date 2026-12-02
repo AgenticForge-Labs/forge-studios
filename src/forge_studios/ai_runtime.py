@@ -86,6 +86,43 @@ class AIRuntimeMediaClient:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
+    def speech(
+        self,
+        *,
+        model: str,
+        words: str,
+        voice: str,
+        response_format: str,
+        speed: float | None = None,
+        trace: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        body: dict[str, Any] = {
+            "model": model,
+            "input": words,
+            "voice": voice,
+            "response_format": response_format,
+        }
+        if speed is not None:
+            body["speed"] = speed
+        if trace is not None:
+            body["trace"] = trace
+        try:
+            response = self.client.post(
+                f"{self.base_url}/v1/audio/speech",
+                headers={"Authorization": f"Bearer {self.token}"},
+                json=body,
+            )
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise AIRuntimeError(f"AI Runtime speech returned HTTP {exc.response.status_code}") from exc
+        except httpx.HTTPError as exc:
+            raise AIRuntimeError(f"AI Runtime speech request failed: {type(exc).__name__}") from exc
+        content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if not response.content or (content_type and content_type != "application/octet-stream"
+                                    and not content_type.startswith("audio/")):
+            raise AIRuntimeError("AI Runtime speech did not return audio")
+        return response
+
     def generate(
         self,
         *,

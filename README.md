@@ -322,6 +322,10 @@ request. Sonilo returns a music stem; Studios, not the provider, remains authori
 the final dialogue/ambience + music mix. Timeline/edit outputs remain reproducible
 projections of the package and selected approved assets.
 
+For voiceover, approve measured WAV takes with `forge-studios narrate`, then
+render with optional finished WAV music, caption sidecars, and a package-level
+loudness target. See [Narration and final audio](docs/NARRATION.md).
+
 ## Cloudflare storage
 
 Forge Born Git holds the final package and checksummed `media-manifest.json`. Studios

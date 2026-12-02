@@ -380,6 +380,7 @@ def render(
     resolution: str = "auto",
     normalize_audio: bool = True,
     target_lufs: float = -16.0,
+    shot_starts: dict[str, float] | None = None,
 ) -> Path:
     """Render approved shots in package order, optionally followed by a branded end card.
 
@@ -415,6 +416,17 @@ def render(
             audio_normalize_filter=norm_filter,
         )
         subprocess.run(cmd,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); segments.append(seg)
+    if shot_starts is not None:
+        # Match the concat demuxer's segment offsets, which use container
+        # duration and can differ from the source stream's frame duration.
+        start = 0.0
+        for item, segment in zip(timeline, segments, strict=True):
+            shot_starts[item["shot_id"]] = start
+            length = subprocess.check_output([
+                _ffprobe_for(ffmpeg), "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=nw=1:nk=1", str(segment),
+            ], text=True)
+            start += float(length)
     extra_duration=0.0
     if end_card:
         card=work/'end-card.mp4'
