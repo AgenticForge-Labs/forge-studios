@@ -106,7 +106,9 @@ def generate_boundary_candidates(
     independent start-only shots; endpoint chaining remains a future/optional mode.
     """
     generated = []
-    shots = package.shots
+    shots = [shot for shot in package.shots if shot.shot_type != "finished_clip"]
+    if not shots:
+        return generated
     total = len(shots)
     if refresh_model:
         # Fail for the entire batch before dispatching *any* paid request.
@@ -250,6 +252,12 @@ def build_storyboard(package: EpisodePackage, path: str | Path) -> Path:
     guide_path = out.with_name(f'{out.stem}.image-guide{out.suffix or ".html"}')
     cards = []
     for shot in package.shots:
+        if shot.shot_type == "finished_clip":
+            clip = package.find_asset(shot.approved_clip_asset_id)
+            source = html.escape(clip.uri, quote=True)
+            cards.append(f'<article><h3>{html.escape(shot.shot_id)} · {shot.duration_seconds:g}s · Finished clip</h3>'
+                         f'<video controls preload="none" src="{source}"></video></article>')
+            continue
         panels = [_frame_panel(package, shot, 'start_frame', shot.start_frame_prompt)]
         if shot.frame_plan.mode == 'start_and_end':
             panels.append(_frame_panel(package, shot, 'end_frame', shot.end_frame_prompt))

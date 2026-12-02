@@ -136,6 +136,8 @@ class AnimatorService:
     def __init__(self, provider: MediaProvider, telemetry: TelemetrySink|None=None): self.provider=provider; self.telemetry=telemetry or TelemetrySink()
     def generate(self, package: EpisodePackage, shot_id: str, *, role: str='start_frame') -> list[AssetRecord]:
         assert_generation_preflight(package); shot=package.find_shot(shot_id)
+        if shot.shot_type == 'finished_clip':
+            raise ValueError(f'Shot {shot_id!r} is a finished clip and cannot generate media')
         if role not in ROLE_KIND: raise ValueError(f'unknown generation role {role!r}')
         if role=='video' and shot.render_strategy != 'generated_video': raise ValueError('shot is not configured for generated video')
         if role=='end_frame' and shot.frame_plan.mode=='start_only':

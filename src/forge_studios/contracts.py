@@ -37,8 +37,9 @@ class Shot(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     shot_id: str
-    duration_seconds: float = Field(gt=0, le=20)
-    site_id: str
+    duration_seconds: float = Field(gt=0, allow_inf_nan=False)
+    shot_type: Literal["generated", "finished_clip"] = "generated"
+    site_id: str | None = None
     site_area_id: str | None = None
     character_ids: list[str] = Field(default_factory=list)
     visible_entity_ids: list[str] = Field(default_factory=list)
@@ -47,8 +48,8 @@ class Shot(BaseModel):
     reference_uses: dict[str, str] = Field(default_factory=dict)
     frame_plan_mode: Literal["start_only", "start_and_end"] | None = None
     inherits_start_from_shot_id: str | None = None
-    start_frame_prompt: str
-    video_prompt: str
+    start_frame_prompt: str | None = None
+    video_prompt: str | None = None
     end_frame_prompt: str | None = None
     start_frame_asset_ids: list[str] = Field(default_factory=list)
     approved_start_frame_asset_id: str | None = None
@@ -78,6 +79,23 @@ class Shot(BaseModel):
 
     @model_validator(mode="after")
     def compile_internal_video_state(self) -> Shot:
+        if self.shot_type == "finished_clip":
+            if not self.approved_clip_asset_id or self.final_clip_asset_id:
+                raise ValueError("finished_clip requires one approved_clip_asset_id")
+            if any(value is not None for value in (
+                self.start_frame_prompt, self.end_frame_prompt, self.video_prompt,
+                self.frame_plan_mode, self.inherits_start_from_shot_id,
+                self.approved_start_frame_asset_id, self.approved_end_frame_asset_id,
+            )) or any((
+                self.reference_asset_ids, self.reference_uses, self.start_frame_asset_ids,
+                self.end_frame_asset_ids, self.candidate_clip_asset_ids,
+            )):
+                raise ValueError("finished_clip cannot carry generation inputs or candidates")
+            return self
+        if self.duration_seconds > 20:
+            raise ValueError("generated shot duration cannot exceed 20s")
+        if self.site_id is None or self.start_frame_prompt is None or self.video_prompt is None:
+            raise ValueError("generated shot requires site_id, start_frame_prompt and video_prompt")
         unknown_reference_uses = set(self.reference_uses) - set(self.reference_asset_ids)
         if unknown_reference_uses:
             raise ValueError(
@@ -159,8 +177,13 @@ class EpisodePackage(BaseModel):
         asset_ids = [asset.asset_id for asset in self.assets]
         if len(asset_ids) != len(set(asset_ids)):
             raise ValueError("asset ids must be unique")
-        known_assets = set(asset_ids)
+        assets = {asset.asset_id: asset for asset in self.assets}
+        known_assets = set(assets)
         for shot in self.shots:
+            if shot.shot_type == "finished_clip":
+                clip = assets.get(shot.approved_clip_asset_id)
+                if clip is None or clip.kind != "video" or clip.status != "approved":
+                    raise ValueError(f"finished_clip {shot.shot_id!r} requires an approved video asset")
             missing_assets = set(shot.reference_asset_ids) - known_assets
             if missing_assets:
                 raise ValueError(

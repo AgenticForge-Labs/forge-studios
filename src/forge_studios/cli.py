@@ -80,7 +80,7 @@ def _storyboard(args):
             raise ValueError('--refresh-model-candidates cannot auto-approve new images')
         without_refs = [
             shot.shot_id for shot in p.shots
-            if not shot.frame_plan.chain_from_shot_id and not shot.reference_asset_ids
+            if shot.shot_type != "finished_clip" and not shot.frame_plan.chain_from_shot_id and not shot.reference_asset_ids
         ]
         if without_refs:
             raise ValueError(
@@ -113,6 +113,8 @@ def _storyboard(args):
     if args.auto_approve:
         approved=0
         for shot in p.shots:
+            if shot.shot_type == "finished_clip":
+                continue
             if not shot.frame_plan.chain_from_shot_id and not shot.approved_start_frame_asset_id and shot.start_frame_asset_ids:
                 approve_asset(p,shot.shot_id,'start_frame',shot.start_frame_asset_ids[-1],sink,note='Batch boundary-frame auto-approval')
                 approved += 1
