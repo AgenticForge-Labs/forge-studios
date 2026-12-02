@@ -116,7 +116,7 @@ def mix_program_audio(
             # Dynamic loudnorm may pad its final analysis window. Trim the
             # mastered audio after resampling and leave video packets intact.
             sample_limit = round(duration * _RATE)
-            audio_filter += f",aresample={_RATE},atrim=end_sample={sample_limit}"
+            audio_filter += f",aresample={_RATE},atrim=end_sample={sample_limit},asetpts=N/SR/TB"
             _ffmpeg([
                 ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(picture), "-i", str(mixed),
                 "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
