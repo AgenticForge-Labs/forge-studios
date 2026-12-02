@@ -72,8 +72,9 @@ intent.
 ## Shared evidence and research lineage
 
 Studios always writes its complete local JSONL telemetry. If
-`AGENTICFORGE_EVIDENCE_TOKEN` is configured, it also mirrors those authoritative
-production events to AgenticForge Platform. Central events retain production/episode/
+`PLATFORM_DATABASE_URL` (an `evidence_writer` login) and `PLATFORM_ORGANIZATION_ID` are
+configured, it also mirrors those authoritative production events directly into
+AgenticForge Platform Postgres. Central events retain production/episode/
 shot/attempt/asset lineage but replace repeated prompt bodies with SHA-256-addressed
 evidence references.
 
