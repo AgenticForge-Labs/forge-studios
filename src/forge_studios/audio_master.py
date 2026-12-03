@@ -138,6 +138,15 @@ def mix_program_audio(
             measured = _measure(ffmpeg, encoded, verification_target)
             integrated = float(measured["input_i"])
             peak = float(measured["input_tp"])
+            if not master.duck_music and math.isfinite(integrated) and integrated < master.integrated_lufs - 0.5:
+                # Restore loudness lost to peak limiting with a single fixed
+                # gain correction, applied before the same limiter.
+                correction = master.integrated_lufs - integrated
+                loudness_filter = f"volume={correction:.4f}dB,{loudness_filter}"
+                encode(loudness_filter)
+                measured = _measure(ffmpeg, encoded, verification_target)
+                integrated = float(measured["input_i"])
+                peak = float(measured["input_tp"])
             # A small AAC reconstruction overshoot can be corrected without
             # violating the loudness target. Verify the re-encode as well.
             if math.isfinite(integrated) and math.isfinite(peak) and peak > master.true_peak_dbtp:
