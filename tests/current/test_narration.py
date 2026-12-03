@@ -124,7 +124,12 @@ def test_cli_measures_real_mock_wavs_and_masters_voice_with_or_without_finished_
     assert [take["asset_id"] for take in rerun] == [take["asset_id"] for take in takes]
     assert all(take["status"] == "approved" and take["reused"] for take in rerun)
 
-    for name, score_args in (("voice", []), ("voice-and-music", ["--music-wav", str(music)])):
+    for name, duck_music in (("voice", None), ("voice-and-music", True), ("steady-music", False)):
+        score_args = ["--music-wav", str(music)] if duck_music is not None else []
+        if duck_music is False:
+            steady_package = json.loads(path.read_text())
+            steady_package["audio_master"]["duck_music"] = False
+            save_json(path, steady_package)
         output = tmp_path / f"{name}.mp4"
         assert main(["render", *options, "--out", str(output), "--music-mode", "none", *score_args]) == 0
         assert "00:00:00,600 --> 00:00:01,800\nOne two three four" in output.with_suffix(".srt").read_text()
@@ -138,8 +143,11 @@ def test_cli_measures_real_mock_wavs_and_masters_voice_with_or_without_finished_
         audio = struct.unpack(f"<{len(pcm) // 4}f", pcm)
         assert _frequency_level(audio, 0.75, 220) > _frequency_level(audio, 0.45, 220) + 20
         assert _frequency_level(audio, 3.55, 220) > _frequency_level(audio, 3.2, 220) + 20
-        if score_args:
+        if duck_music is True:
             assert _frequency_level(audio, 0.75, 680) < _frequency_level(audio, 0.25, 680) - 9
+        if duck_music is False:
+            assert abs(_frequency_level(audio, 0.75, 680) - _frequency_level(audio, 0.25, 680)) < 0.5
+        if score_args:
             assert abs(_frequency_level(audio, 2.90, 680) - _frequency_level(audio, 3.05, 680)) < 0.5
 
     package = load_package(path)

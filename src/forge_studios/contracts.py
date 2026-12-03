@@ -180,6 +180,7 @@ class AudioMaster(BaseModel):
 
     integrated_lufs: float = Field(ge=-70, le=-5)
     true_peak_dbtp: float = Field(ge=-9, le=0)
+    duck_music: bool = True
 
 
 class EpisodePackage(BaseModel):

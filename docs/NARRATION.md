@@ -78,7 +78,10 @@ It uses the selected clip audio as the dialogue and ambience bed.
 `--music-wav` supplies a finished score placed at the start of the video, with
 unity gain by default. Use `--music-level` to change that gain. Narration lowers
 the score by up to 12 dB with a 120 ms lead-in and 300 ms recovery across the
-whole picture lock. For a show configured to generate a score, the regular
+whole picture lock. Set `audio_master.duck_music` to `false` to keep the score
+gain independent of narration. This also uses fixed program gain and a short
+peak limiter so loudness normalization preserves the music level through gaps
+in speech. For a show configured to generate a score, the regular
 music settings still apply when a finished WAV is absent. `--music-mode none`
 disables score generation.
 

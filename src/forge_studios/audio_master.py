@@ -74,7 +74,7 @@ def mix_program_audio(
             fade_out = min(fade_out, duration - start)
             if fade_out > 0:
                 music_chain += f",afade=t=out:st={start:.9f}:d={fade_out:.9f}"
-        if lines:
+        if lines and (master is None or master.duck_music):
             music_chain += f",asetnsamples=n=240:p=0,volume='{_duck_expression(lines)}':eval=frame"
         filters.append(f"{music_chain}[music]")
         tracks.append("[music]")
@@ -104,14 +104,23 @@ def mix_program_audio(
             true_peak = max(-9.0, master.true_peak_dbtp - 0.5)
             verification_target = f"I={master.integrated_lufs:g}:TP={true_peak:g}:LRA=7"
             measured = _measure(ffmpeg, mixed, verification_target)
-            if not math.isfinite(float(measured["input_i"])):
+            input_loudness = float(measured["input_i"])
+            if not math.isfinite(input_loudness):
                 raise ValueError("program audio is too quiet or short to measure integrated loudness")
-            loudness_filter = (
-                f"loudnorm={verification_target}:linear=true:"
-                f"measured_I={measured['input_i']}:measured_TP={measured['input_tp']}:"
-                f"measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}:"
-                f"offset={measured['target_offset']}"
-            )
+            if master.duck_music:
+                loudness_filter = (
+                    f"loudnorm={verification_target}:linear=true:"
+                    f"measured_I={measured['input_i']}:measured_TP={measured['input_tp']}:"
+                    f"measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}:"
+                    f"offset={measured['target_offset']}"
+                )
+            else:
+                gain = master.integrated_lufs - input_loudness
+                ceiling = 10 ** (true_peak / 20)
+                loudness_filter = (
+                    f"volume={gain:.4f}dB,aresample=192000,"
+                    f"alimiter=limit={ceiling:.8f}:attack=2:release=20:level=false:latency=true"
+                )
         def encode(audio_filter: str) -> None:
             # Dynamic loudnorm may pad its final analysis window. Trim the
             # mastered audio after resampling and leave video packets intact.
