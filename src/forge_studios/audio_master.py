@@ -12,7 +12,8 @@ from .contracts import AudioMaster
 from .narration import PlacedLine
 
 _RATE = 48000
-_STEREO = f"aresample={_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo"
+_STEREO_FORMAT = "aformat=sample_fmts=fltp:channel_layouts=stereo"
+_STEREO = f"aresample={_RATE},{_STEREO_FORMAT}"
 
 
 def _ffmpeg(command: list[str]) -> str:
@@ -61,7 +62,10 @@ def mix_program_audio(
         raise FileNotFoundError(music)
     if picture.resolve() == output.resolve() or (music is not None and music.resolve() == output.resolve()):
         raise ValueError("the final mix needs a separate output path")
-    filters = [f"[0:a]{_STEREO},asetpts=PTS-STARTPTS,apad,atrim=duration={duration:.9f}[base]"]
+    # Respect the picture lock's packet timestamps at clip boundaries. AAC
+    # padding can otherwise accumulate as a delay against picture and cues.
+    timed_audio = f"aresample={_RATE}:async=1:min_hard_comp=0.006:first_pts=0,{_STEREO_FORMAT}"
+    filters = [f"[0:a]{timed_audio},apad,atrim=duration={duration:.9f}[base]"]
     tracks = ["[base]"]
     inputs = ["-i", str(picture)]
     if music is not None:
