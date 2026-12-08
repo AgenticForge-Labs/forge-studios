@@ -59,7 +59,11 @@ def resolve_final_media(package: EpisodePackage, *, ffprobe: str = "ffprobe") ->
         asset=package.find_asset(chosen)
         media=probe_media(asset.uri, ffprobe=ffprobe, image=asset.kind in _IMAGE_KINDS)
         duration=shot.duration_seconds if asset.kind in _IMAGE_KINDS else media['duration_seconds']
-        timeline.append({'shot_id':shot.shot_id,'asset_id':chosen,'uri':asset.uri,'kind':asset.kind,'start_seconds':t,'duration_seconds':duration,'edit_intent':shot.edit_intent, **media})
+        item = {'shot_id': shot.shot_id, 'asset_id': chosen, 'uri': asset.uri, 'kind': asset.kind,
+                'start_seconds': t, 'duration_seconds': duration, 'edit_intent': shot.edit_intent, **media}
+        if shot.shot_type == "finished_clip":
+            item["finished_clip"] = True
+        timeline.append(item)
         t += duration
     return timeline
 
@@ -184,6 +188,7 @@ def _segment_command(
     width: int = 1280,
     height: int = 720,
     audio_normalize_filter: str | None = None,
+    finished_clip: bool = False,
 ) -> list[str]:
     """Normalize a segment while preserving authored audio and optional final fade."""
     duration_seconds=float(duration)
@@ -226,9 +231,12 @@ def _segment_command(
             '-map','0:v:0','-map','0:a:0',
             *common,'-shortest',str(seg),
         ]
+    # Finished video is the duration authority. A rounded-down source MP4
+    # duration can otherwise make the silent input end before its last frame.
+    silent_duration = [] if finished_clip else ['-t', duration]
     return [
         ffmpeg,'-y','-i',str(src),
-        '-f','lavfi','-t',duration,'-i',_SILENT_AUDIO,
+        '-f','lavfi',*silent_duration,'-i',_SILENT_AUDIO,
         '-map','0:v:0','-map','1:a:0',
         *common,'-shortest',str(seg),
     ]
@@ -380,6 +388,7 @@ def render(
     resolution: str = "auto",
     normalize_audio: bool = True,
     target_lufs: float = -16.0,
+    shot_starts: dict[str, float] | None = None,
 ) -> Path:
     """Render approved shots in package order, optionally followed by a branded end card.
 
@@ -413,14 +422,38 @@ def render(
             fade_out_seconds=min(final_fade, float(dur)) if i==len(timeline)-1 else 0.0,
             width=width,height=height,
             audio_normalize_filter=norm_filter,
+            finished_clip=item.get("finished_clip", False),
         )
         subprocess.run(cmd,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); segments.append(seg)
+    concat_entries = []
+    start = 0.0
+    for item, segment in zip(timeline, segments, strict=True):
+        concat_entries.append(f"file '{segment.resolve()}'\n")
+        if shot_starts is not None:
+            shot_starts[item["shot_id"]] = start
+        if item.get("finished_clip"):
+            frame_count = subprocess.check_output([
+                _ffprobe_for(ffmpeg), "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=nb_frames", "-of", "default=nw=1:nk=1", str(segment),
+            ], text=True)
+            segment_duration = int(frame_count) / 30
+            concat_entries.append(f"duration {segment_duration:.9f}\n")
+        elif shot_starts is not None:
+            # The default concat offset comes from the container duration.
+            segment_duration = float(subprocess.check_output([
+                _ffprobe_for(ffmpeg), "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=nw=1:nk=1", str(segment),
+            ], text=True))
+        else:
+            continue
+        start += segment_duration
     extra_duration=0.0
     if end_card:
         card=work/'end-card.mp4'
         subprocess.run(_end_card_command(ffmpeg=ffmpeg,spec=end_card,output=card,width=width,height=height),check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        segments.append(card); extra_duration=end_card.duration_seconds
-    concat=work/'concat.txt'; concat.write_text(''.join(f"file '{p.resolve()}'\n" for p in segments))
+        concat_entries.append(f"file '{card.resolve()}'\n")
+        extra_duration=end_card.duration_seconds
+    concat=work/'concat.txt'; concat.write_text(''.join(concat_entries))
     subprocess.run([ffmpeg,'-y','-f','concat','-safe','0','-i',str(concat),'-c','copy',str(output)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     (telemetry or TelemetrySink()).emit(
         'final_render.completed',production_id=package.production_id,episode_id=package.episode_id,

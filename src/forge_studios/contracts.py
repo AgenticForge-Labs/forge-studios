@@ -37,8 +37,9 @@ class Shot(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     shot_id: str
-    duration_seconds: float = Field(gt=0, le=20)
-    site_id: str
+    duration_seconds: float = Field(gt=0, allow_inf_nan=False)
+    shot_type: Literal["generated", "finished_clip"] = "generated"
+    site_id: str | None = None
     site_area_id: str | None = None
     character_ids: list[str] = Field(default_factory=list)
     visible_entity_ids: list[str] = Field(default_factory=list)
@@ -47,8 +48,8 @@ class Shot(BaseModel):
     reference_uses: dict[str, str] = Field(default_factory=dict)
     frame_plan_mode: Literal["start_only", "start_and_end"] | None = None
     inherits_start_from_shot_id: str | None = None
-    start_frame_prompt: str
-    video_prompt: str
+    start_frame_prompt: str | None = None
+    video_prompt: str | None = None
     end_frame_prompt: str | None = None
     start_frame_asset_ids: list[str] = Field(default_factory=list)
     approved_start_frame_asset_id: str | None = None
@@ -78,6 +79,23 @@ class Shot(BaseModel):
 
     @model_validator(mode="after")
     def compile_internal_video_state(self) -> Shot:
+        if self.shot_type == "finished_clip":
+            if not self.approved_clip_asset_id or self.final_clip_asset_id:
+                raise ValueError("finished_clip requires one approved_clip_asset_id")
+            if any(value is not None for value in (
+                self.start_frame_prompt, self.end_frame_prompt, self.video_prompt,
+                self.frame_plan_mode, self.inherits_start_from_shot_id,
+                self.approved_start_frame_asset_id, self.approved_end_frame_asset_id,
+            )) or any((
+                self.reference_asset_ids, self.reference_uses, self.start_frame_asset_ids,
+                self.end_frame_asset_ids, self.candidate_clip_asset_ids,
+            )):
+                raise ValueError("finished_clip cannot carry generation inputs or candidates")
+            return self
+        if self.duration_seconds > 20:
+            raise ValueError("generated shot duration cannot exceed 20s")
+        if self.site_id is None or self.start_frame_prompt is None or self.video_prompt is None:
+            raise ValueError("generated shot requires site_id, start_frame_prompt and video_prompt")
         unknown_reference_uses = set(self.reference_uses) - set(self.reference_asset_ids)
         if unknown_reference_uses:
             raise ValueError(
@@ -130,6 +148,41 @@ class AssetRecord(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class NarrationLine(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    line_id: str = Field(min_length=1)
+    words: str = Field(min_length=1, max_length=50_000)
+    voice: str = Field(default="lucian", min_length=1)
+    model: str = Field(default="heygen/heygen-voice-1-turbo", min_length=1)
+    start_seconds: float | None = Field(default=None, ge=0)
+    shot_id: str | None = Field(default=None, min_length=1)
+    offset_seconds: float = Field(default=0, ge=0)
+    gain_db: float = 0
+    caption: str | None = Field(default=None, min_length=1)
+    speed: float | None = Field(default=None, gt=0, le=4)
+
+    @model_validator(mode="after")
+    def validate_line(self) -> NarrationLine:
+        if (self.start_seconds is None) == (self.shot_id is None):
+            raise ValueError("narration requires either start_seconds or shot_id")
+        if self.shot_id is None and self.offset_seconds:
+            raise ValueError("narration offset_seconds requires shot_id")
+        for name in ("line_id", "words", "voice", "model", "caption"):
+            value = getattr(self, name)
+            if value is not None and not value.strip():
+                raise ValueError(f"narration {name} cannot be blank")
+        return self
+
+
+class AudioMaster(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    integrated_lufs: float = Field(ge=-70, le=-5)
+    true_peak_dbtp: float = Field(ge=-9, le=0)
+    duck_music: bool = True
+
+
 class EpisodePackage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -148,6 +201,8 @@ class EpisodePackage(BaseModel):
     target_duration_seconds: float
     shots: list[Shot] = Field(default_factory=list)
     assets: list[AssetRecord] = Field(default_factory=list)
+    narration: list[NarrationLine] = Field(default_factory=list)
+    audio_master: AudioMaster | None = None
     finishing: dict[str, Any] = Field(default_factory=dict)
     trace: dict[str, Any] = Field(default_factory=dict)
 
@@ -159,13 +214,24 @@ class EpisodePackage(BaseModel):
         asset_ids = [asset.asset_id for asset in self.assets]
         if len(asset_ids) != len(set(asset_ids)):
             raise ValueError("asset ids must be unique")
-        known_assets = set(asset_ids)
+        assets = {asset.asset_id: asset for asset in self.assets}
+        known_assets = set(assets)
         for shot in self.shots:
+            if shot.shot_type == "finished_clip":
+                clip = assets.get(shot.approved_clip_asset_id)
+                if clip is None or clip.kind != "video" or clip.status != "approved":
+                    raise ValueError(f"finished_clip {shot.shot_id!r} requires an approved video asset")
             missing_assets = set(shot.reference_asset_ids) - known_assets
             if missing_assets:
                 raise ValueError(
                     f"shot {shot.shot_id!r} references unknown assets: {sorted(missing_assets)}"
                 )
+        line_ids = {line.line_id for line in self.narration}
+        if len(line_ids) != len(self.narration):
+            raise ValueError("narration line ids must be unique")
+        for line in self.narration:
+            if line.shot_id is not None and line.shot_id not in shot_ids:
+                raise ValueError(f"narration line {line.line_id!r} references unknown shot {line.shot_id!r}")
         total = sum(shot.duration_seconds for shot in self.shots)
         if abs(total - self.target_duration_seconds) > 0.5:
             raise ValueError(

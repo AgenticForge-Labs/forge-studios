@@ -254,7 +254,8 @@ def validate_frame_plans(
 ) -> list[FramePlanIssue]:
     issues: list[FramePlanIssue] = []
     shots = ordered_shots(package)
-    selected = [shot for shot in shots if shot_id is None or shot.shot_id == shot_id]
+    selected = [shot for shot in shots if shot.shot_type != "finished_clip"
+                and (shot_id is None or shot.shot_id == shot_id)]
     positions = {item.shot_id: index for index, item in enumerate(shots)}
     locations = _site_by_shot(package)
 

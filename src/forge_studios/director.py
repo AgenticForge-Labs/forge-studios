@@ -41,6 +41,8 @@ def plan_work(package: EpisodePackage) -> list[WorkItem]:
                 continue
             chain_predecessors.setdefault(predecessor.shot_id,[]).append(candidate.shot_id)
     for shot in package.shots:
+            if shot.shot_type == 'finished_clip':
+                continue
             if shot.execution_route == 'animator':
                 chain_predecessor = None
                 if shot.frame_plan.chain_from_shot_id:
