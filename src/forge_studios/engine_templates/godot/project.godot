@@ -1,0 +1,27 @@
+config_version=5
+
+[application]
+
+config/name="Forge Studios Animation"
+config/features=PackedStringArray("4.6", "GL Compatibility")
+run/main_scene="res://player.tscn"
+boot_splash/show_image=false
+boot_splash/bg_color=Color(0, 0, 0, 1)
+
+[display]
+
+window/size/viewport_width=960
+window/size/viewport_height=540
+window/size/window_width_override=960
+window/size/window_height_override=540
+window/stretch/mode="viewport"
+
+[editor]
+
+movie_writer/video_quality=0.92
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+environment/defaults/default_clear_color=Color(0, 0, 0, 1)

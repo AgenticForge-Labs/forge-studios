@@ -9,9 +9,9 @@ import json
 import math
 import re
 from pathlib import Path
-from urllib.parse import urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from .asset_resolution import manifest_storage_keys, resolve_local_media
 from .contracts import EpisodePackage
 from .media_types import sniff_image_bytes
 from .storyboard import build_storyboard
@@ -34,36 +34,6 @@ def _scrub(value):
             return value.split("?", 1)[0] + "?[REDACTED]"
         return value
     return value
-
-
-def _source_path(uri: str, *, package_dir: Path) -> Path | None:
-    """Never fetch arbitrary URLs; resolve only local file and manifest-backed media."""
-    if uri.startswith(("https://", "http://", "asset://", "data:")):
-        return None
-    if uri.startswith("file://"):
-        from urllib.parse import unquote
-        parts = urlsplit(uri)
-        if parts.netloc not in ("", "localhost"):
-            return None
-        return Path(unquote(parts.path))
-    if "://" in uri:
-        return None
-    path = Path(uri).expanduser()
-    return path if path.is_absolute() else package_dir / path
-
-
-def _resolve_media(asset, package_dir: Path, asset_root: Path | None, storage_keys: dict[str, str]) -> Path | None:
-    candidate = _source_path(asset.uri, package_dir=package_dir)
-    if candidate is not None and candidate.is_file():
-        return candidate.resolve()
-    if asset_root is not None and (asset.storage_key or storage_keys.get(asset.asset_id)):
-        key = Path(asset.storage_key or storage_keys[asset.asset_id])
-        if key.is_absolute() or ".." in key.parts:
-            return None
-        candidate = (asset_root / key).resolve()
-        if candidate.is_relative_to(asset_root.resolve()) and candidate.is_file():
-            return candidate
-    return None
 
 
 def _json(value) -> bytes:
@@ -111,15 +81,7 @@ def export_storyboard_review(
     target = Path(output_path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
     root = Path(asset_root).expanduser().resolve() if asset_root else None
-    storage_keys: dict[str, str] = {}
-    if asset_manifest:
-        import yaml
-        raw = yaml.safe_load(Path(asset_manifest).expanduser().read_text())
-        if not isinstance(raw, dict) or raw.get("kind") != "asset_manifest":
-            raise ValueError("asset manifest must have kind=asset_manifest")
-        storage_keys = {str(item["asset_id"]): str(item["storage_key"])
-                        for item in raw.get("assets", [])
-                        if isinstance(item, dict) and "asset_id" in item and "storage_key" in item}
+    storage_keys = manifest_storage_keys(asset_manifest) if asset_manifest else {}
     review = package.model_copy(deep=True)
     payloads: dict[str, bytes] = {}
     image_locations: dict[str, str] = {}
@@ -134,7 +96,7 @@ def export_storyboard_review(
         if asset_id in unresolved:
             return None
         asset = review.find_asset(asset_id)
-        path = _resolve_media(asset, source.parent, root, storage_keys)
+        path = resolve_local_media(asset, source.parent, root, storage_keys)
         data = path.read_bytes() if path is not None else b""
         signature = sniff_image_bytes(data)
         if signature is None:

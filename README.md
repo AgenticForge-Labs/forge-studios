@@ -192,6 +192,16 @@ metered requests. Comparison results are portable review ZIPs only; nothing
 is auto-approved or registered in the production package. See
 `docs/STORYBOARD_REVIEW_EXPORT.md`.
 
+## Offline Godot and Unreal animation
+
+`forge-studios animation-export` turns approved episode art and an authored
+motion sheet into portable Godot and Unreal Engine projects. Both play the same
+2D layers and keyframes. `forge-studios animation-encode` combines a native
+capture with an optional reused soundtrack to produce a draft review MP4.
+`forge-studios render-import` splits an offline episode render (Blender,
+Godot or Unreal) into per-shot clip candidates for the normal approval and
+Filmmaker path. See [the engine animation guide](docs/ENGINE_ANIMATION.md).
+
 ## Reference semantics
 
 Forge Worlds resolves world/view IDs to stable reference assets before handoff.

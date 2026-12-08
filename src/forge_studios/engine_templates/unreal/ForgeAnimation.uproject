@@ -1,0 +1,7 @@
+{
+  "FileVersion": 3,
+  "EngineAssociation": "5.4",
+  "Category": "",
+  "Description": "Offline Forge Studios animation player",
+  "Modules": [{ "Name": "ForgeAnimation", "Type": "Runtime", "LoadingPhase": "Default" }]
+}

@@ -131,6 +131,7 @@ def test_normal_video_default_uses_heygen_1080p_and_rejects_unsupported_duration
     monkeypatch, tmp_path,
 ):
     import pytest
+
     from forge_studios.providers.fal import video_model_profile
 
     monkeypatch.delenv("FORGE_STUDIOS_MODE", raising=False)
@@ -181,6 +182,7 @@ def test_normal_video_default_uses_heygen_1080p_and_rejects_unsupported_duration
 
 def test_ltx_fast_override_keeps_its_duration_and_prompt_char_profile(tmp_path):
     import pytest
+
     from forge_studios.providers.fal import video_model_profile
 
     profile = video_model_profile("fal-ai/ltx-2.3/image-to-video/fast")

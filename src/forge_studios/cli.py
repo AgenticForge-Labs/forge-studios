@@ -6,6 +6,9 @@ from .asset_resolution import bind_missing_references,discover_asset_sources
 from .clip_qa import DEFAULT_CLIP_QA_MODEL,evaluate_generated_clip,qa_package_clips,record_clip_qa_result
 from .continuity import extract_boundary_frames
 from .director import AutonomyPolicy,DirectorService,plan_work
+from .animation_audit import audit_animation_capture
+from .engine_animation import encode_animation_capture,export_animation_projects
+from .render_import import import_render
 from .filmmaker import parse_resolution,render,write_edit_plan
 from .finishing import discover_finishing_profile,finish_episode,finishing_profile_from_package,load_finishing_profile,score_video
 from .frame_plan import validate_frame_plans
@@ -173,6 +176,33 @@ def _export_storyboard(args):
         except OSError:
             print(f'Open output directory manually: {out.parent}')
 
+def _animation_export(args):
+    width, height = parse_resolution(args.resolution) or (960, 540)
+    print(export_animation_projects(
+        args.package, out=args.out, asset_root=args.asset_root, asset_manifest=args.asset_manifest,
+        engines=tuple(args.engine or ("godot", "unreal")), motion_path=args.motion,
+        art_manifest=args.art_manifest, width=width, height=height, fps=args.fps,
+        approved_clip_audio=args.approved_clip_audio, preserve_authored_timing=args.preserve_authored_timing,
+        telemetry=TelemetrySink(args.telemetry),
+    ))
+
+def _animation_encode(args):
+    print(encode_animation_capture(args.project, args.frames or args.movie, args.out, telemetry=TelemetrySink(args.telemetry)))
+
+def _animation_audit(args):
+    print(audit_animation_capture(args.project, args.video, args.out, reference_video=args.reference_video))
+
+
+def _render_import(args):
+    p=load_package(args.package)
+    out=args.output_dir or _media_output_dir(args,p)
+    assets=import_render(p,render_manifest=args.render_manifest,video=args.video,output_dir=out,
+                         asset_root=args.asset_root or discover_asset_sources(args.package)[1],
+                         shot_ids=args.shot_id,crf=args.crf,telemetry=TelemetrySink(args.telemetry))
+    save_json(args.package,p)
+    for asset in assets: print(f'{asset.shot_id}\t{asset.asset_id}\t{asset.uri}')
+
+
 def _generate(args):
     p=load_package(args.package); assert_generation_preflight(p)
     manifest, root = args.asset_manifest, args.asset_root
@@ -334,6 +364,45 @@ def build_parser():
     review.add_argument('--git-sha',action='append',help='repository=full_commit_sha (repeatable)')
     review.add_argument('--open-dir',action='store_true',help='open ZIP directory in the desktop file browser')
     review.set_defaults(func=_export_storyboard)
+    animation = sub.add_parser("animation-export", help="bundle approved episode art into portable Godot and Unreal projects")
+    animation.add_argument("--package", required=True)
+    animation.add_argument("--asset-manifest", required=True)
+    animation.add_argument("--asset-root", required=True)
+    animation.add_argument("--out", required=True)
+    animation.add_argument("--engine", choices=["godot", "unreal"], action="append", help="repeatable, default is both engines")
+    animation.add_argument("--motion", help="authored JSON motion sheet")
+    animation.add_argument("--art-manifest", help="asset manifest for additional animation layers")
+    animation.add_argument("--resolution", default="960x540", type=_resolution_arg)
+    animation.add_argument("--fps", type=int, default=24)
+    animation.add_argument("--approved-clip-audio", action="store_true", help="use the audio and timing of each approved clip")
+    animation.add_argument("--preserve-authored-timing", action="store_true",
+                           help="keep package shot durations and fit approved clip audio to each shot")
+    animation.add_argument("--telemetry", default=".agenticforge/telemetry.jsonl")
+    animation.set_defaults(func=_animation_export)
+    encode = sub.add_parser("animation-encode", help="encode an engine capture with the bundle's optional soundtrack")
+    encode.add_argument("--project", required=True)
+    capture = encode.add_mutually_exclusive_group(required=True)
+    capture.add_argument("--frames", help="directory containing frame00000000.png onward")
+    capture.add_argument("--movie", help="native Godot Movie Maker AVI capture")
+    encode.add_argument("--out", required=True)
+    encode.add_argument("--telemetry", default=".agenticforge/telemetry.jsonl")
+    encode.set_defaults(func=_animation_encode)
+    audit = sub.add_parser("animation-audit", help="check native capture timing and compare sampled shot frames")
+    audit.add_argument("--project", required=True)
+    audit.add_argument("--video", required=True)
+    audit.add_argument("--reference-video", help="optional capture of the same animation from another engine")
+    audit.add_argument("--out", required=True)
+    audit.set_defaults(func=_animation_audit)
+    ri = sub.add_parser("render-import", help="split an offline episode render into per-shot clip candidates")
+    ri.add_argument("--package", required=True)
+    ri.add_argument("--render-manifest", required=True, help="Blender <name>.render.json or engine animation.json")
+    ri.add_argument("--video", required=True, help="encoded whole-episode render matching the manifest")
+    ri.add_argument("--asset-root", help="forge-assets root; candidates go under its episode candidates directory")
+    ri.add_argument("--output-dir", help="explicit candidate directory")
+    ri.add_argument("--shot-id", action="append", help="repeatable; default imports every rendered shot")
+    ri.add_argument("--crf", type=int, default=16)
+    ri.add_argument("--telemetry", default=".agenticforge/telemetry.jsonl")
+    ri.set_defaults(func=_render_import)
     g=sub.add_parser('generate'); g.add_argument('--package',required=True); g.add_argument('--shot-id',required=True); g.add_argument('--role',choices=['start_frame','end_frame','video'],default='start_frame'); g.add_argument('--provider',choices=['mock','fal'],default='mock'); g.add_argument('--output-dir'); g.add_argument('--asset-manifest'); g.add_argument('--asset-root'); g.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); g.add_argument('--provider-timeout',type=float,default=None); g.add_argument('--provider-poll-interval',type=float,default=None); g.add_argument('--qa',action='store_true',help='run optional multimodal clip QA when role=video'); g.add_argument('--qa-model',default=None,help='explicit clip QA model override'); g.add_argument('--qa-max-retries',type=int,default=0,help='retry clip generation up to N times when QA flags a clip'); g.set_defaults(func=_generate)
     a=sub.add_parser('approve'); a.add_argument('--package',required=True); a.add_argument('--shot-id',required=True); a.add_argument('--kind',choices=['start_frame','end_frame','clip'],required=True); a.add_argument('--asset-id',required=True); a.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); _review_args(a); a.set_defaults(func=_approve)
     rj=sub.add_parser('reject'); rj.add_argument('--package',required=True); rj.add_argument('--shot-id',required=True); rj.add_argument('--asset-id',required=True); rj.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); _review_args(rj,rejection=True); rj.set_defaults(func=_reject)
