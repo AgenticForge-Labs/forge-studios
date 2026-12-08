@@ -12,9 +12,11 @@ from urllib.request import urlretrieve
 
 from .ai_runtime import AIRuntimeMediaClient, runtime_asset, studios_trace
 from .asset_resolution import discover_asset_sources
-from .contracts import EpisodePackage
-from .filmmaker import EndCardRenderSpec, render
+from .audio_master import mix_program_audio
+from .contracts import AudioMaster, EpisodePackage
+from .filmmaker import EndCardRenderSpec, probe_media, render
 from .local_config import LocalSecretStore
+from .narration import PlacedLine, place_narration, write_captions
 from .telemetry import TelemetrySink
 
 
@@ -490,6 +492,9 @@ def score_video(
     production_id: str|None=None,
     episode_id: str|None=None,
     show_id: str|None=None,
+    lines: list[PlacedLine] | None = None,
+    master: AudioMaster | None = None,
+    music_wav: Path | None = None,
 ) -> Path:
     """Generate a fresh music stem for an existing picture lock and mix it deterministically."""
     source=Path(video).expanduser().resolve(); out=Path(output).expanduser().resolve(); sink=telemetry or TelemetrySink()
@@ -497,29 +502,49 @@ def score_video(
         raise ValueError('music scoring output must differ from the input picture lock')
     music=profile.music
     mode=music_mode or (music.default_mode if music else 'none')
-    if mode=='none' or not music or not music.enabled:
-        out.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(source,out); return out
-    if music.provider!='fal':
-        raise ValueError(f'unsupported music provider: {music.provider!r}')
-    prompt=compose_music_prompt(profile,mode,custom_prompt=music_prompt,direction=music_direction)
-    influence=music.prompt_influence if prompt_influence is None else prompt_influence
-    level=music.mix_level if music_level is None else music_level
-    music_path=Path(music_output).expanduser().resolve() if music_output else out.with_name(f'{out.stem}-music.m4a')
-    generate_sonilo_music(
-        source,music_path,model=music.model,prompt=prompt,prompt_influence=influence,
-        telemetry=sink,progress=progress,client_timeout_seconds=client_timeout_seconds,
-        poll_interval_seconds=poll_interval_seconds,production_id=production_id,
-        episode_id=episode_id,show_id=show_id,
-    )
-    if profile.end_card and profile.end_card.enabled:
-        lead_before_end = max(5.0, profile.end_card.duration_seconds + profile.end_card.fade_seconds)
-        fade_duration = max(music.fade_out_seconds, lead_before_end - profile.end_card.duration_seconds + music.fade_out_seconds)
-    else:
-        lead_before_end = 0.0
-        fade_duration = music.fade_out_seconds
+    program_mix = bool(lines or master or music_wav)
+    music_path = music_wav
+    level = 1.0 if music_level is None else music_level
+    fade_in = fade_out = lead_before_end = 0.0
+
+    if music_wav is None and mode != 'none' and music and music.enabled:
+        if music.provider != 'fal':
+            raise ValueError(f'unsupported music provider: {music.provider!r}')
+        prompt = compose_music_prompt(profile, mode, custom_prompt=music_prompt, direction=music_direction)
+        influence = music.prompt_influence if prompt_influence is None else prompt_influence
+        level = music.mix_level if music_level is None else music_level
+        music_path = Path(music_output).expanduser().resolve() if music_output else out.with_name(f'{out.stem}-music.m4a')
+        generate_sonilo_music(
+            source, music_path, model=music.model, prompt=prompt, prompt_influence=influence,
+            telemetry=sink, progress=progress, client_timeout_seconds=client_timeout_seconds,
+            poll_interval_seconds=poll_interval_seconds, production_id=production_id,
+            episode_id=episode_id, show_id=show_id,
+        )
+        fade_in = music.fade_in_seconds
+        fade_out = music.fade_out_seconds
+        if profile.end_card and profile.end_card.enabled:
+            lead_before_end = max(5.0, profile.end_card.duration_seconds + profile.end_card.fade_seconds)
+            fade_out = max(fade_out, lead_before_end - profile.end_card.duration_seconds + fade_out)
+    if program_mix:
+        duration = probe_media(str(source), ffprobe=_ffprobe_for(ffmpeg))["duration_seconds"]
+        metrics = mix_program_audio(
+            source, out, duration=duration, lines=lines or [], music=music_path, music_level=level,
+            master=master, ffmpeg=ffmpeg, fade_in=fade_in, fade_out=fade_out,
+            fade_out_start=duration - lead_before_end if 0 < lead_before_end < duration else None,
+        )
+        sink.emit(
+            'final_mix.completed', video=str(source), music=str(music_path) if music_path else None,
+            uri=str(out), production_id=production_id, episode_id=episode_id, show_id=show_id,
+            narration_lines=len(lines or []), **metrics,
+        )
+        return out
+    if music_path is None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, out)
+        return out
     return mix_music(
-        source,music_path,out,ffmpeg=ffmpeg,level=level,fade_in_seconds=music.fade_in_seconds,
-        fade_out_seconds=fade_duration,fade_out_before_end_seconds=lead_before_end,
+        source,music_path,out,ffmpeg=ffmpeg,level=level,fade_in_seconds=fade_in,
+        fade_out_seconds=fade_out,fade_out_before_end_seconds=lead_before_end,
         telemetry=sink,production_id=production_id,episode_id=episode_id,show_id=show_id,
     )
 
@@ -530,6 +555,7 @@ def finish_episode(
     package_path: str|Path,
     output: str|Path,
     profile: FinishingProfile,
+    music_wav: Path | None = None,
     manifest_path: str|Path|None=None,
     asset_root: str|Path|None=None,
     ffmpeg: str='ffmpeg',
@@ -547,7 +573,7 @@ def finish_episode(
     poll_interval_seconds: float=5.0,
     normalize_audio: bool=True,
 ) -> Path:
-    """Create picture lock, generate one Sonilo stem, then produce the authoritative final mix."""
+    """Create picture lock, then finish it with the configured music and narration."""
     out=Path(output).expanduser().resolve(); out.parent.mkdir(parents=True,exist_ok=True); sink=telemetry or TelemetrySink()
     discovered_manifest,discovered_root=discover_asset_sources(package_path)
     manifest=Path(manifest_path).expanduser().resolve() if manifest_path else discovered_manifest
@@ -558,11 +584,33 @@ def finish_episode(
             raise ValueError('end card requires --asset-manifest/--asset-root or discoverable Forge Born asset sources')
         end_card=resolve_end_card(profile,manifest_path=manifest,asset_root=root,package=package)
     picture=Path(picture_lock_output).expanduser().resolve() if picture_lock_output else out.with_name(f'{out.stem}-picture-lock{out.suffix}')
-    render(package,picture,ffmpeg=ffmpeg,telemetry=sink,end_card=end_card,resolution=resolution,normalize_audio=normalize_audio)
-    return score_video(
+    if picture == out:
+        raise ValueError("picture lock output must differ from the final output")
+    if music_wav is not None:
+        if music_wav.suffix.lower() != ".wav" or not music_wav.is_file():
+            raise ValueError(f"finished music must be a local WAV file: {music_wav}")
+        if music_wav.resolve() in {out, picture}:
+            raise ValueError("finished music must differ from both render outputs")
+    program_mix = bool(package.narration or package.audio_master or music_wav)
+    shot_starts = {} if any(line.shot_id for line in package.narration) else None
+    render(
+        package, picture, ffmpeg=ffmpeg, telemetry=sink, end_card=end_card, resolution=resolution,
+        normalize_audio=normalize_audio and not program_mix, shot_starts=shot_starts,
+    )
+    lines = []
+    if package.narration:
+        duration = probe_media(str(picture), ffprobe=_ffprobe_for(ffmpeg))["duration_seconds"]
+        lines = place_narration(
+            package, package_path=Path(package_path).resolve(), shot_starts=shot_starts or {}, duration=duration,
+        )
+    result = score_video(
         picture,out,profile=profile,music_mode=music_mode,music_prompt=music_prompt,music_direction=music_direction,
         prompt_influence=prompt_influence,music_level=music_level,music_output=music_output,ffmpeg=ffmpeg,
         telemetry=sink,progress=progress,client_timeout_seconds=client_timeout_seconds,
         poll_interval_seconds=poll_interval_seconds,production_id=package.production_id,
         episode_id=package.episode_id,show_id=package.show_id,
+        lines=lines, master=package.audio_master, music_wav=music_wav,
     )
+    if lines:
+        write_captions(lines, result)
+    return result

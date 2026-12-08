@@ -148,6 +148,41 @@ class AssetRecord(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class NarrationLine(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    line_id: str = Field(min_length=1)
+    words: str = Field(min_length=1, max_length=50_000)
+    voice: str = Field(default="lucian", min_length=1)
+    model: str = Field(default="heygen/heygen-voice-1-turbo", min_length=1)
+    start_seconds: float | None = Field(default=None, ge=0)
+    shot_id: str | None = Field(default=None, min_length=1)
+    offset_seconds: float = Field(default=0, ge=0)
+    gain_db: float = 0
+    caption: str | None = Field(default=None, min_length=1)
+    speed: float | None = Field(default=None, gt=0, le=4)
+
+    @model_validator(mode="after")
+    def validate_line(self) -> NarrationLine:
+        if (self.start_seconds is None) == (self.shot_id is None):
+            raise ValueError("narration requires either start_seconds or shot_id")
+        if self.shot_id is None and self.offset_seconds:
+            raise ValueError("narration offset_seconds requires shot_id")
+        for name in ("line_id", "words", "voice", "model", "caption"):
+            value = getattr(self, name)
+            if value is not None and not value.strip():
+                raise ValueError(f"narration {name} cannot be blank")
+        return self
+
+
+class AudioMaster(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    integrated_lufs: float = Field(ge=-70, le=-5)
+    true_peak_dbtp: float = Field(ge=-9, le=0)
+    duck_music: bool = True
+
+
 class EpisodePackage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -166,6 +201,8 @@ class EpisodePackage(BaseModel):
     target_duration_seconds: float
     shots: list[Shot] = Field(default_factory=list)
     assets: list[AssetRecord] = Field(default_factory=list)
+    narration: list[NarrationLine] = Field(default_factory=list)
+    audio_master: AudioMaster | None = None
     finishing: dict[str, Any] = Field(default_factory=dict)
     trace: dict[str, Any] = Field(default_factory=dict)
 
@@ -189,6 +226,12 @@ class EpisodePackage(BaseModel):
                 raise ValueError(
                     f"shot {shot.shot_id!r} references unknown assets: {sorted(missing_assets)}"
                 )
+        line_ids = {line.line_id for line in self.narration}
+        if len(line_ids) != len(self.narration):
+            raise ValueError("narration line ids must be unique")
+        for line in self.narration:
+            if line.shot_id is not None and line.shot_id not in shot_ids:
+                raise ValueError(f"narration line {line.line_id!r} references unknown shot {line.shot_id!r}")
         total = sum(shot.duration_seconds for shot in self.shots)
         if abs(total - self.target_duration_seconds) > 0.5:
             raise ValueError(
