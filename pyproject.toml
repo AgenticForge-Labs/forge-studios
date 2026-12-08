@@ -32,6 +32,9 @@ forge-studios = "forge_studios.entrypoint:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+forge_studios = ["engine_templates/godot/*", "engine_templates/unreal/*", "engine_templates/unreal/Config/*", "engine_templates/unreal/Source/*", "engine_templates/unreal/Source/ForgeAnimation/*"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests/current"]

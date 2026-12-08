@@ -4,8 +4,12 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 from .animator import AnimatorService, assert_generation_preflight
 from .asset_resolution import bind_missing_references,discover_asset_sources
+from .clip_qa import DEFAULT_CLIP_QA_MODEL,evaluate_generated_clip,qa_package_clips,record_clip_qa_result
 from .continuity import extract_boundary_frames
 from .director import AutonomyPolicy,DirectorService,plan_work
+from .animation_audit import audit_animation_capture
+from .engine_animation import encode_animation_capture,export_animation_projects
+from .render_import import import_render
 from .filmmaker import parse_resolution,render,write_edit_plan
 from .finishing import FinishingProfile,discover_finishing_profile,finish_episode,finishing_profile_from_package,load_finishing_profile,score_video
 from .frame_plan import validate_frame_plans
@@ -100,8 +104,11 @@ def _storyboard(args):
         if bound:
             save_json(args.package,p)
             print(f'bound {len(bound)} missing reference asset(s)')
+    if args.max_retries < 0:
+        raise ValueError('--max-retries must be non-negative')
     if args.generate:
         animator=AnimatorService(_provider(args.provider,_media_output_dir(args,p),progress=print,client_timeout_seconds=args.provider_timeout,poll_interval_seconds=args.provider_poll_interval,image_edit_model=args.image_edit_model),sink)
+        verification_report={} if args.verify else None
         generated=_run_with_failure_checkpoint(
             args.package,p,
             lambda: generate_boundary_candidates(
@@ -109,9 +116,17 @@ def _storyboard(args):
                 refresh_model=animator.provider.image_edit_model if args.refresh_model_candidates else None,
                 on_frame_complete=lambda package,shot,role,assets: save_json(args.package,package),
                 progress=print,
+                verify=args.verify,
+                max_retries=args.max_retries,
+                vision_model=args.vision_model,
+                verification_report=verification_report,
             ),
         )
         print(f'generated {len(generated)} boundary-frame candidate(s)')
+        if args.verify and verification_report:
+            outcomes=[entry for roles in verification_report.values() for entry in roles.values()]
+            passed=sum(1 for entry in outcomes if entry.get('passed'))
+            print(f'verified {passed}/{len(outcomes)} boundary frame(s)')
     if args.auto_approve:
         approved=0
         for shot in p.shots:
@@ -165,6 +180,33 @@ def _export_storyboard(args):
         except OSError:
             print(f'Open output directory manually: {out.parent}')
 
+def _animation_export(args):
+    width, height = parse_resolution(args.resolution) or (960, 540)
+    print(export_animation_projects(
+        args.package, out=args.out, asset_root=args.asset_root, asset_manifest=args.asset_manifest,
+        engines=tuple(args.engine or ("godot", "unreal")), motion_path=args.motion,
+        art_manifest=args.art_manifest, width=width, height=height, fps=args.fps,
+        approved_clip_audio=args.approved_clip_audio, preserve_authored_timing=args.preserve_authored_timing,
+        telemetry=TelemetrySink(args.telemetry),
+    ))
+
+def _animation_encode(args):
+    print(encode_animation_capture(args.project, args.frames or args.movie, args.out, telemetry=TelemetrySink(args.telemetry)))
+
+def _animation_audit(args):
+    print(audit_animation_capture(args.project, args.video, args.out, reference_video=args.reference_video))
+
+
+def _render_import(args):
+    p=load_package(args.package)
+    out=args.output_dir or _media_output_dir(args,p)
+    assets=import_render(p,render_manifest=args.render_manifest,video=args.video,output_dir=out,
+                         asset_root=args.asset_root or discover_asset_sources(args.package)[1],
+                         shot_ids=args.shot_id,crf=args.crf,telemetry=TelemetrySink(args.telemetry))
+    save_json(args.package,p)
+    for asset in assets: print(f'{asset.shot_id}\t{asset.asset_id}\t{asset.uri}')
+
+
 def _generate(args):
     p=load_package(args.package); assert_generation_preflight(p)
     manifest, root = args.asset_manifest, args.asset_root
@@ -187,16 +229,50 @@ def _generate(args):
             )
     service=AnimatorService(_provider(args.provider,_media_output_dir(args,p),progress=print,client_timeout_seconds=args.provider_timeout,poll_interval_seconds=args.provider_poll_interval),TelemetrySink(args.telemetry))
     assets=_run_with_failure_checkpoint(args.package,p,lambda: service.generate(p,args.shot_id,role=args.role))
+    if getattr(args,'qa',False) and args.role=='video' and assets:
+        qa_model=getattr(args,'qa_model',None) or DEFAULT_CLIP_QA_MODEL
+        max_retries=max(0,int(getattr(args,'qa_max_retries',0) or 0))
+        qa_result=None
+        for attempt in range(max_retries+1):
+            clip_asset=assets[-1]
+            qa_result=evaluate_generated_clip(p,shot,clip_asset.uri,model=qa_model)
+            record_clip_qa_result(p,args.shot_id,clip_asset.asset_id,qa_result)
+            if not qa_result['flagged'] or attempt>=max_retries:
+                break
+            assets=_run_with_failure_checkpoint(args.package,p,lambda: service.generate(p,args.shot_id,role='video'))
+        save_json(args.package,p)
+        print(json.dumps({
+            'assets':[a.model_dump(mode='json') for a in assets],
+            'clip_qa':{
+                'asset_id':assets[-1].asset_id,
+                'passed':qa_result['passed'],
+                'flagged':qa_result['flagged'],
+                'flagged_criteria':qa_result['flagged_criteria'],
+                'summary':qa_result['summary'],
+                'evaluator_model':qa_result['evaluator_model'],
+            },
+        },indent=2))
+        return
     save_json(args.package,p); print(json.dumps([a.model_dump(mode='json') for a in assets],indent=2))
 def _approve(args):
     p=load_package(args.package); approve_asset(p,args.shot_id,args.kind,args.asset_id,TelemetrySink(args.telemetry),note=args.note,tags=args.tag,scores=_scores(args.score)); save_json(args.package,p); print(args.asset_id)
 def _reject(args):
     p=load_package(args.package); reject_asset(p,args.shot_id,args.asset_id,TelemetrySink(args.telemetry),reason=args.reason,tags=args.tag,scores=_scores(args.score)); save_json(args.package,p); print(args.asset_id)
 def _plan(args): print(json.dumps([w.__dict__ for w in plan_work(load_package(args.package))],indent=2))
+def _qa_clips(args):
+    p=load_package(args.package)
+    report=qa_package_clips(p,shot_ids=args.shot_id,model=args.model,record_in_package=args.write_package)
+    if args.write_package:
+        save_json(args.package,p)
+    if args.out:
+        out_path=Path(args.out)
+        out_path.parent.mkdir(parents=True,exist_ok=True)
+        out_path.write_text(json.dumps(report,indent=2),encoding='utf-8')
+    print(json.dumps(report,indent=2))
 def _auto(args):
     p=load_package(args.package); assert_generation_preflight(p); sink=TelemetrySink(args.telemetry); animator=AnimatorService(_provider(args.provider,_media_output_dir(args,p)),sink)
     director=DirectorService(animator,telemetry=sink)
-    policy=AutonomyPolicy(auto_approve_frames=args.auto_approve_frames,auto_approve_clips=args.auto_approve_clips,allow_generated_video=args.allow_video,max_actions=args.max_actions)
+    policy=AutonomyPolicy(auto_approve_frames=args.auto_approve_frames,auto_approve_clips=args.auto_approve_clips,allow_generated_video=args.allow_video,max_actions=args.max_actions,qa_clips=getattr(args,'qa',False),qa_strict=getattr(args,'qa_strict',False),qa_model=getattr(args,'qa_model',None),qa_max_retries=getattr(args,'qa_max_retries',0))
     result=_run_with_failure_checkpoint(args.package,p,lambda: director.run_until_blocked(p,policy)); save_json(args.package,p); print(json.dumps({'status':result.status,'actions_completed':result.actions_completed,'next_work':result.next_work.__dict__ if result.next_work else None},indent=2))
 def _edit_plan(args): print(write_edit_plan(load_package(args.package),args.out))
 def _load_finishing(args, package=None):
@@ -332,7 +408,7 @@ def build_parser():
     p=argparse.ArgumentParser(prog='forge-studios'); sub=p.add_subparsers(dest='cmd',required=True)
     k=sub.add_parser('keys'); ks=k.add_subparsers(dest='action',required=True); st=ks.add_parser('set'); st.add_argument('name'); st.add_argument('value',nargs='?'); ks.add_parser('list'); k.set_defaults(func=_keys)
     v=sub.add_parser('validate'); v.add_argument('path'); v.set_defaults(func=_package)
-    sb=sub.add_parser('storyboard'); sb.add_argument('--package',required=True); sb.add_argument('--out',required=True); sb.add_argument('--generate',action='store_true',help='generate missing start/end boundary-frame candidate pairs before assembling HTML'); sb.add_argument('--auto-approve',action='store_true',help='approve generated boundary frames after the pair is created (off by default for human review)'); sb.add_argument('--asset-manifest',help='asset manifest used to bind missing canonical/reusable references'); sb.add_argument('--asset-root',help='root directory for manifest storage keys'); sb.add_argument('--provider',choices=['mock','fal'],default='mock'); sb.add_argument('--image-edit-model',help='explicit Fal image editing model, without changing other profiles'); sb.add_argument('--refresh-model-candidates',action='store_true',help='regenerate existing mismatched-model boundary candidates; resume by reusing matching local candidates'); sb.add_argument('--output-dir'); sb.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); sb.add_argument('--provider-timeout',type=float,default=None,help='maximum seconds to wait for one provider request (default: 300 or FAL_CLIENT_TIMEOUT_SECONDS)'); sb.add_argument('--provider-poll-interval',type=float,default=None,help='seconds between provider status updates (default: 5 or FAL_POLL_INTERVAL_SECONDS)'); sb.add_argument('--open',action='store_true',help='open the generated boundary-frame storyboard HTML in the system browser'); sb.set_defaults(func=_storyboard)
+    sb=sub.add_parser('storyboard'); sb.add_argument('--package',required=True); sb.add_argument('--out',required=True); sb.add_argument('--generate',action='store_true',help='generate missing start/end boundary-frame candidate pairs before assembling HTML'); sb.add_argument('--auto-approve',action='store_true',help='approve generated boundary frames after the pair is created (off by default for human review)'); sb.add_argument('--asset-manifest',help='asset manifest used to bind missing canonical/reusable references'); sb.add_argument('--asset-root',help='root directory for manifest storage keys'); sb.add_argument('--provider',choices=['mock','fal'],default='mock'); sb.add_argument('--image-edit-model',help='explicit Fal image editing model, without changing other profiles'); sb.add_argument('--refresh-model-candidates',action='store_true',help='regenerate existing mismatched-model boundary candidates; resume by reusing matching local candidates'); sb.add_argument('--output-dir'); sb.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); sb.add_argument('--provider-timeout',type=float,default=None,help='maximum seconds to wait for one provider request (default: 300 or FAL_CLIENT_TIMEOUT_SECONDS)'); sb.add_argument('--provider-poll-interval',type=float,default=None,help='seconds between provider status updates (default: 5 or FAL_POLL_INTERVAL_SECONDS)'); sb.add_argument('--verify',action='store_true',help='evaluate newly generated boundary frames with the VLM evaluator and retry failures'); sb.add_argument('--max-retries',type=int,default=1,help='maximum retry regenerations per frame when --verify fails (default: 1)'); sb.add_argument('--vision-model',default=None,help='optional VLM model override for --verify'); sb.add_argument('--open',action='store_true',help='open the generated boundary-frame storyboard HTML in the system browser'); sb.set_defaults(func=_storyboard)
     review=sub.add_parser('storyboard-export',help='package existing storyboard images, references, metadata and diagnostics for offline review (no generation)')
     review.add_argument('--package',required=True)
     review.add_argument('--out',help='output ZIP; defaults to ~/Downloads/<episode>-storyboard-review.zip')
@@ -343,11 +419,51 @@ def build_parser():
     review.add_argument('--git-sha',action='append',help='repository=full_commit_sha (repeatable)')
     review.add_argument('--open-dir',action='store_true',help='open ZIP directory in the desktop file browser')
     review.set_defaults(func=_export_storyboard)
-    g=sub.add_parser('generate'); g.add_argument('--package',required=True); g.add_argument('--shot-id',required=True); g.add_argument('--role',choices=['start_frame','end_frame','video'],default='start_frame'); g.add_argument('--provider',choices=['mock','fal'],default='mock'); g.add_argument('--output-dir'); g.add_argument('--asset-manifest'); g.add_argument('--asset-root'); g.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); g.add_argument('--provider-timeout',type=float,default=None); g.add_argument('--provider-poll-interval',type=float,default=None); g.set_defaults(func=_generate)
+    animation = sub.add_parser("animation-export", help="bundle approved episode art into portable Godot and Unreal projects")
+    animation.add_argument("--package", required=True)
+    animation.add_argument("--asset-manifest", required=True)
+    animation.add_argument("--asset-root", required=True)
+    animation.add_argument("--out", required=True)
+    animation.add_argument("--engine", choices=["godot", "unreal"], action="append", help="repeatable, default is both engines")
+    animation.add_argument("--motion", help="authored JSON motion sheet")
+    animation.add_argument("--art-manifest", help="asset manifest for additional animation layers")
+    animation.add_argument("--resolution", default="960x540", type=_resolution_arg)
+    animation.add_argument("--fps", type=int, default=24)
+    animation.add_argument("--approved-clip-audio", action="store_true", help="use the audio and timing of each approved clip")
+    animation.add_argument("--preserve-authored-timing", action="store_true",
+                           help="keep package shot durations and fit approved clip audio to each shot")
+    animation.add_argument("--telemetry", default=".agenticforge/telemetry.jsonl")
+    animation.set_defaults(func=_animation_export)
+    encode = sub.add_parser("animation-encode", help="encode an engine capture with the bundle's optional soundtrack")
+    encode.add_argument("--project", required=True)
+    capture = encode.add_mutually_exclusive_group(required=True)
+    capture.add_argument("--frames", help="directory containing frame00000000.png onward")
+    capture.add_argument("--movie", help="native Godot Movie Maker AVI capture")
+    encode.add_argument("--out", required=True)
+    encode.add_argument("--telemetry", default=".agenticforge/telemetry.jsonl")
+    encode.set_defaults(func=_animation_encode)
+    audit = sub.add_parser("animation-audit", help="check native capture timing and compare sampled shot frames")
+    audit.add_argument("--project", required=True)
+    audit.add_argument("--video", required=True)
+    audit.add_argument("--reference-video", help="optional capture of the same animation from another engine")
+    audit.add_argument("--out", required=True)
+    audit.set_defaults(func=_animation_audit)
+    ri = sub.add_parser("render-import", help="split an offline episode render into per-shot clip candidates")
+    ri.add_argument("--package", required=True)
+    ri.add_argument("--render-manifest", required=True, help="Blender <name>.render.json or engine animation.json")
+    ri.add_argument("--video", required=True, help="encoded whole-episode render matching the manifest")
+    ri.add_argument("--asset-root", help="forge-assets root; candidates go under its episode candidates directory")
+    ri.add_argument("--output-dir", help="explicit candidate directory")
+    ri.add_argument("--shot-id", action="append", help="repeatable; default imports every rendered shot")
+    ri.add_argument("--crf", type=int, default=16)
+    ri.add_argument("--telemetry", default=".agenticforge/telemetry.jsonl")
+    ri.set_defaults(func=_render_import)
+    g=sub.add_parser('generate'); g.add_argument('--package',required=True); g.add_argument('--shot-id',required=True); g.add_argument('--role',choices=['start_frame','end_frame','video'],default='start_frame'); g.add_argument('--provider',choices=['mock','fal'],default='mock'); g.add_argument('--output-dir'); g.add_argument('--asset-manifest'); g.add_argument('--asset-root'); g.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); g.add_argument('--provider-timeout',type=float,default=None); g.add_argument('--provider-poll-interval',type=float,default=None); g.add_argument('--qa',action='store_true',help='run optional multimodal clip QA when role=video'); g.add_argument('--qa-model',default=None,help='explicit clip QA model override'); g.add_argument('--qa-max-retries',type=int,default=0,help='retry clip generation up to N times when QA flags a clip'); g.set_defaults(func=_generate)
     a=sub.add_parser('approve'); a.add_argument('--package',required=True); a.add_argument('--shot-id',required=True); a.add_argument('--kind',choices=['start_frame','end_frame','clip'],required=True); a.add_argument('--asset-id',required=True); a.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); _review_args(a); a.set_defaults(func=_approve)
     rj=sub.add_parser('reject'); rj.add_argument('--package',required=True); rj.add_argument('--shot-id',required=True); rj.add_argument('--asset-id',required=True); rj.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); _review_args(rj,rejection=True); rj.set_defaults(func=_reject)
     d=sub.add_parser('plan'); d.add_argument('--package',required=True); d.set_defaults(func=_plan)
-    au=sub.add_parser('auto'); au.add_argument('--package',required=True); au.add_argument('--provider',choices=['mock','fal'],default='mock'); au.add_argument('--output-dir'); au.add_argument('--asset-root'); au.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); au.add_argument('--auto-approve-frames',action='store_true'); au.add_argument('--auto-approve-clips',action='store_true'); au.add_argument('--allow-video',action='store_true'); au.add_argument('--max-actions',type=int,default=100); au.set_defaults(func=_auto)
+    au=sub.add_parser('auto'); au.add_argument('--package',required=True); au.add_argument('--provider',choices=['mock','fal'],default='mock'); au.add_argument('--output-dir'); au.add_argument('--asset-root'); au.add_argument('--telemetry',default='.agenticforge/telemetry.jsonl'); au.add_argument('--auto-approve-frames',action='store_true'); au.add_argument('--auto-approve-clips',action='store_true'); au.add_argument('--allow-video',action='store_true'); au.add_argument('--max-actions',type=int,default=100); au.add_argument('--qa',action='store_true',help='run optional inline clip QA after video generation'); au.add_argument('--qa-strict',action='store_true',help='hold QA-flagged clips at review_clip instead of auto-approving'); au.add_argument('--qa-model',default=None,help='explicit clip QA model override'); au.add_argument('--qa-max-retries',type=int,default=0,help='retry clip generation up to N times when QA flags a clip'); au.set_defaults(func=_auto)
+    qc=sub.add_parser('qa-clips'); qc.add_argument('--package',required=True); qc.add_argument('--shot-id',action='append',help='optional shot ID filter (repeatable)'); qc.add_argument('--model',default=DEFAULT_CLIP_QA_MODEL,help=f'multimodal clip QA model (default: {DEFAULT_CLIP_QA_MODEL})'); qc.add_argument('--out',help='optional JSON report output path'); qc.add_argument('--write-package',action='store_true',help='persist clip_qa flags back into package.json'); qc.set_defaults(func=_qa_clips)
     ep=sub.add_parser('edit-plan'); ep.add_argument('--package',required=True); ep.add_argument('--out',required=True); ep.set_defaults(func=_edit_plan)
     nn = sub.add_parser("narrate", help="generate or review measured narration WAV takes")
     nn.add_argument("--package", required=True)

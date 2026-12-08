@@ -21,22 +21,29 @@ from .telemetry import TelemetrySink
 
 
 MusicMode = Literal['video', 'style', 'custom', 'none']
+EndCardLayout = Literal['centered_stack', 'corner_brand']
 
 
 @dataclass(frozen=True)
 class EndCardProfile:
     enabled: bool
     main_logo_asset_id: str
-    secondary_logo_asset_id: str
+    secondary_logo_asset_id: str | None = None
+    layout: EndCardLayout = 'centered_stack'
     duration_seconds: float = 3.0
     fade_seconds: float = 0.35
-    main_width_fraction: float = 0.58
-    secondary_width_fraction: float = 0.16
+    main_width_fraction: float = 0.54
+    main_max_height_fraction: float = 0.30
+    secondary_width_fraction: float = 0.28
+    secondary_max_height_fraction: float = 0.185
     margin_fraction: float = 0.04
     zoom_start: float = 0.96
     zoom_end: float = 1.06
     background: str = 'black'
     show_episode_info: bool = True
+    urls: tuple[str, ...] = ()
+    website_text: str | None = None
+    url_separator: str = '   |   '
     copyright_text: str | None = None
     copyright_holder: str | None = None
     copyright_year: int | None = None
@@ -76,6 +83,50 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     return value
 
 
+def _coerce_urls(raw: Any) -> tuple[str, ...]:
+    if isinstance(raw, str):
+        text = raw.strip()
+        return (text,) if text else ()
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(item).strip() for item in raw if str(item).strip())
+    return ()
+
+
+def _end_card_profile_from_mapping(end_raw: Any) -> EndCardProfile | None:
+    if not isinstance(end_raw, dict) or not bool(end_raw.get('enabled', True)):
+        return None
+    main_raw = end_raw.get('main_logo_asset_id')
+    if not main_raw:
+        raise ValueError('end_card requires main_logo_asset_id when enabled')
+    secondary_raw = end_raw.get('secondary_logo_asset_id')
+    layout = str(end_raw.get('layout') or 'centered_stack')
+    if layout not in {'centered_stack', 'corner_brand'}:
+        raise ValueError(f'unsupported end_card layout: {layout!r}')
+    return EndCardProfile(
+        enabled=True,
+        main_logo_asset_id=str(main_raw).strip(),
+        secondary_logo_asset_id=str(secondary_raw).strip() if secondary_raw else None,
+        layout=layout,  # type: ignore[arg-type]
+        duration_seconds=float(end_raw.get('duration_seconds', 3.0)),
+        fade_seconds=float(end_raw.get('fade_seconds', 0.35)),
+        main_width_fraction=float(end_raw.get('main_width_fraction', 0.54)),
+        main_max_height_fraction=float(end_raw.get('main_max_height_fraction', 0.30)),
+        secondary_width_fraction=float(end_raw.get('secondary_width_fraction', 0.28)),
+        secondary_max_height_fraction=float(end_raw.get('secondary_max_height_fraction', 0.185)),
+        margin_fraction=float(end_raw.get('margin_fraction', 0.04)),
+        zoom_start=float(end_raw.get('zoom_start', 0.96)),
+        zoom_end=float(end_raw.get('zoom_end', 1.06)),
+        background=str(end_raw.get('background', 'black')),
+        show_episode_info=bool(end_raw.get('show_episode_info', True)),
+        urls=_coerce_urls(end_raw.get('urls')),
+        website_text=str(end_raw['website_text']).strip() if end_raw.get('website_text') else None,
+        url_separator=str(end_raw.get('url_separator') or '   |   '),
+        copyright_text=str(end_raw['copyright_text']) if end_raw.get('copyright_text') else None,
+        copyright_holder=str(end_raw['copyright_holder']) if end_raw.get('copyright_holder') else None,
+        copyright_year=int(end_raw['copyright_year']) if end_raw.get('copyright_year') is not None else None,
+    )
+
+
 def discover_finishing_profile(package_path: str|Path) -> Path | None:
     """Find a production override or show-owned finishing profile above a package."""
     package=Path(package_path).expanduser().resolve()
@@ -96,26 +147,7 @@ def load_finishing_profile(path: str|Path) -> FinishingProfile:
     profile_path=Path(path).expanduser().resolve(); raw=_load_yaml(profile_path)
     if raw.get('kind')!='finishing_profile':
         raise ValueError(f'finishing profile must have kind=finishing_profile: {profile_path}')
-    end_raw=raw.get('end_card')
-    end_card=None
-    if isinstance(end_raw,dict) and bool(end_raw.get('enabled',True)):
-        end_card=EndCardProfile(
-            enabled=True,
-            main_logo_asset_id=str(end_raw['main_logo_asset_id']),
-            secondary_logo_asset_id=str(end_raw['secondary_logo_asset_id']),
-            duration_seconds=float(end_raw.get('duration_seconds',3.0)),
-            fade_seconds=float(end_raw.get('fade_seconds',0.35)),
-            main_width_fraction=float(end_raw.get('main_width_fraction',0.58)),
-            secondary_width_fraction=float(end_raw.get('secondary_width_fraction',0.16)),
-            margin_fraction=float(end_raw.get('margin_fraction',0.04)),
-            zoom_start=float(end_raw.get('zoom_start',0.96)),
-            zoom_end=float(end_raw.get('zoom_end',1.06)),
-            background=str(end_raw.get('background','black')),
-            show_episode_info=bool(end_raw.get('show_episode_info',True)),
-            copyright_text=str(end_raw['copyright_text']) if end_raw.get('copyright_text') else None,
-            copyright_holder=str(end_raw['copyright_holder']) if end_raw.get('copyright_holder') else None,
-            copyright_year=int(end_raw['copyright_year']) if end_raw.get('copyright_year') is not None else None,
-        )
+    end_card=_end_card_profile_from_mapping(raw.get('end_card'))
     music_raw=raw.get('music')
     music=None
     if isinstance(music_raw,dict) and bool(music_raw.get('enabled',True)):
@@ -165,6 +197,30 @@ def resolve_manifest_asset(asset_id: str, *, manifest_path: str|Path, asset_root
     return path
 
 
+def _resolve_end_card_asset(
+    asset_id: str,
+    *,
+    package: EpisodePackage | None,
+    manifest_path: str|Path|None,
+    asset_root: str|Path|None,
+) -> Path:
+    if package is not None:
+        for asset in package.assets:
+            if asset.asset_id != asset_id:
+                continue
+            uri = asset.uri
+            if uri and not uri.startswith(('http://', 'https://', 'asset://')):
+                candidate = Path(uri).expanduser()
+                if candidate.is_file():
+                    return candidate.resolve()
+    if not manifest_path or not asset_root:
+        raise ValueError(
+            f'end card asset {asset_id!r} is not bound locally on package and no '
+            '--asset-manifest/--asset-root or discoverable asset sources were found'
+        )
+    return resolve_manifest_asset(asset_id, manifest_path=manifest_path, asset_root=asset_root)
+
+
 def _episode_label_from_package(package: EpisodePackage | None) -> str | None:
     if package is None:
         return None
@@ -196,8 +252,8 @@ def _resolve_copyright_text(spec: EndCardProfile) -> str | None:
 def resolve_end_card(
     profile: FinishingProfile,
     *,
-    manifest_path: str|Path,
-    asset_root: str|Path,
+    manifest_path: str|Path|None = None,
+    asset_root: str|Path|None = None,
     package: EpisodePackage | None = None,
 ) -> EndCardRenderSpec | None:
     spec=profile.end_card
@@ -205,50 +261,78 @@ def resolve_end_card(
         return None
     episode_label = _episode_label_from_package(package) if spec.show_episode_info else None
     episode_title = package.title.strip() if (spec.show_episode_info and package and package.title) else None
+    main_logo = _resolve_end_card_asset(
+        spec.main_logo_asset_id,
+        package=package,
+        manifest_path=manifest_path,
+        asset_root=asset_root,
+    )
+    secondary_logo = (
+        _resolve_end_card_asset(
+            spec.secondary_logo_asset_id,
+            package=package,
+            manifest_path=manifest_path,
+            asset_root=asset_root,
+        )
+        if spec.secondary_logo_asset_id
+        else None
+    )
     return EndCardRenderSpec(
-        main_logo=resolve_manifest_asset(spec.main_logo_asset_id,manifest_path=manifest_path,asset_root=asset_root),
-        secondary_logo=resolve_manifest_asset(spec.secondary_logo_asset_id,manifest_path=manifest_path,asset_root=asset_root),
+        main_logo=main_logo,
+        secondary_logo=secondary_logo,
+        layout=spec.layout,
         duration_seconds=spec.duration_seconds,
         fade_seconds=spec.fade_seconds,
         main_width_fraction=spec.main_width_fraction,
+        main_max_height_fraction=spec.main_max_height_fraction,
         secondary_width_fraction=spec.secondary_width_fraction,
+        secondary_max_height_fraction=spec.secondary_max_height_fraction,
         margin_fraction=spec.margin_fraction,
         zoom_start=spec.zoom_start,
         zoom_end=spec.zoom_end,
         background=spec.background,
         episode_label=episode_label,
         episode_title=episode_title,
+        website_text=spec.website_text,
+        urls=spec.urls,
+        url_separator=spec.url_separator,
         copyright_text=_resolve_copyright_text(spec),
     )
 
 
 def finishing_profile_from_package(package: EpisodePackage, package_path: str|Path='episode-package.json') -> FinishingProfile | None:
-    """Build a music-only FinishingProfile from EpisodePackage.finishing when present."""
-    raw=package.finishing.get('music') if isinstance(package.finishing, dict) else None
-    if not isinstance(raw, dict) or not bool(raw.get('enabled', True)):
-        return None
-    desc=raw.get('description') or raw.get('prompt') or raw.get('template')
-    inline=str(desc).strip() if isinstance(desc, str) and desc.strip() else None
-    mode=str(raw.get('mode') or raw.get('default_mode') or 'style')
-    if mode not in {'video','style','custom','none'}:
-        raise ValueError(f'unsupported default music mode: {mode!r}')
-    if mode=='style' and not inline:
+    """Build a FinishingProfile from EpisodePackage.finishing (end_card and/or music) when present."""
+    finishing = package.finishing if isinstance(package.finishing, dict) else {}
+    end_card = _end_card_profile_from_mapping(finishing.get('end_card'))
+
+    music: MusicProfile | None = None
+    raw = finishing.get('music')
+    if isinstance(raw, dict) and bool(raw.get('enabled', True)):
+        desc=raw.get('description') or raw.get('prompt') or raw.get('template')
+        inline=str(desc).strip() if isinstance(desc, str) and desc.strip() else None
+        mode=str(raw.get('mode') or raw.get('default_mode') or 'style')
+        if mode not in {'video','style','custom','none'}:
+            raise ValueError(f'unsupported default music mode: {mode!r}')
+        if mode != 'style' or inline:
+            music=MusicProfile(
+                enabled=True,
+                provider=str(raw.get('provider','fal')),
+                model=str(raw.get('model','sonilo/v1.1/video-to-music')),
+                default_mode=mode,  # type: ignore[arg-type]
+                inline_prompt=inline,
+                prompt_influence=float(raw.get('prompt_influence',0.5)),
+                mix_level=float(raw.get('mix_level',0.18)),
+                fade_in_seconds=float(raw.get('fade_in_seconds',0.4)),
+                fade_out_seconds=float(raw.get('fade_out_seconds',0.8)),
+            )
+
+    if end_card is None and music is None:
         return None
     return FinishingProfile(
         path=Path(package_path).expanduser().resolve(),
         profile_id=f'{package.show_id}_package_finishing',
-        end_card=None,
-        music=MusicProfile(
-            enabled=True,
-            provider=str(raw.get('provider','fal')),
-            model=str(raw.get('model','sonilo/v1.1/video-to-music')),
-            default_mode=mode,  # type: ignore[arg-type]
-            inline_prompt=inline,
-            prompt_influence=float(raw.get('prompt_influence',0.5)),
-            mix_level=float(raw.get('mix_level',0.18)),
-            fade_in_seconds=float(raw.get('fade_in_seconds',0.4)),
-            fade_out_seconds=float(raw.get('fade_out_seconds',0.8)),
-        ),
+        end_card=end_card,
+        music=music,
     )
 
 
@@ -580,8 +664,6 @@ def finish_episode(
     root=Path(asset_root).expanduser().resolve() if asset_root else discovered_root
     end_card=None
     if profile.end_card:
-        if not manifest or not root:
-            raise ValueError('end card requires --asset-manifest/--asset-root or discoverable Forge Born asset sources')
         end_card=resolve_end_card(profile,manifest_path=manifest,asset_root=root,package=package)
     picture=Path(picture_lock_output).expanduser().resolve() if picture_lock_output else out.with_name(f'{out.stem}-picture-lock{out.suffix}')
     if picture == out:

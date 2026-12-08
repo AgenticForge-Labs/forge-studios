@@ -1,0 +1,5 @@
+.godot/
+*.avi
+*.mp4
+/addons/forge_born_2d/art/painted_clearing.png
+/addons/forge_born_2d/art/painted_rune.png

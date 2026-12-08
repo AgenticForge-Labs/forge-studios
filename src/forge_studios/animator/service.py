@@ -89,8 +89,31 @@ def _reference_input(package: EpisodePackage, shot, asset_id: str, *, start_id: 
     return {'asset_id':asset_id,'production_role':production_role,'entity_id':asset.entity_id,'catalog_role':asset.role,'use':use+role_suffix}
 
 
-def _reference_inputs(package: EpisodePackage, shot, reference_ids: list[str], *, start_id: str|None) -> list[dict]:
-    return [{'image':f'Image {index}',**_reference_input(package,shot,asset_id,start_id=start_id)} for index,asset_id in enumerate(reference_ids,1)]
+def _reference_inputs(
+    package: EpisodePackage,
+    shot,
+    reference_ids: list[str],
+    *,
+    start_id: str|None,
+    extra_inputs_by_id: dict[str, dict] | None = None,
+) -> list[dict]:
+    extra_map = extra_inputs_by_id or {}
+    results = []
+    for index, asset_id in enumerate(reference_ids, 1):
+        extra = extra_map.get(asset_id)
+        if extra is not None and asset_id != start_id:
+            entry = {
+                'image': f'Image {index}',
+                'asset_id': asset_id,
+                'production_role': extra.get('production_role', 'site_state_continuity'),
+                'use': extra.get('use', 'auxiliary site-state and lighting continuity reference'),
+            }
+            if extra.get('source_shot_id'):
+                entry['source_shot_id'] = extra['source_shot_id']
+            results.append(entry)
+        else:
+            results.append({'image': f'Image {index}', **_reference_input(package, shot, asset_id, start_id=start_id)})
+    return results
 
 
 def _boundary_inputs(shot, *, start_id: str|None, end_id: str|None) -> list[dict]:
@@ -134,7 +157,15 @@ def _require_approved_video_boundaries(package: EpisodePackage, shot) -> None:
 
 class AnimatorService:
     def __init__(self, provider: MediaProvider, telemetry: TelemetrySink|None=None): self.provider=provider; self.telemetry=telemetry or TelemetrySink()
-    def generate(self, package: EpisodePackage, shot_id: str, *, role: str='start_frame') -> list[AssetRecord]:
+    def generate(
+        self,
+        package: EpisodePackage,
+        shot_id: str,
+        *,
+        role: str='start_frame',
+        prompt_override: str|None=None,
+        extra_references: list[dict[str, str]]|None=None,
+    ) -> list[AssetRecord]:
         assert_generation_preflight(package); shot=package.find_shot(shot_id)
         if shot.shot_type == 'finished_clip':
             raise ValueError(f'Shot {shot_id!r} is a finished clip and cannot generate media')
@@ -148,8 +179,18 @@ class AnimatorService:
         specific=getattr(shot,ROLE_PROMPT[role],None)
         if not isinstance(specific,str) or not specific.strip():
             raise ValueError(f'Shot {shot_id!r} has no authored {ROLE_PROMPT[role]}; Forge Studios executes package prompts and does not synthesize fallbacks.')
-        prompt=specific.strip()
+        prompt=prompt_override.strip() if isinstance(prompt_override,str) and prompt_override.strip() else specific.strip()
         continuity_assets=_validate_continuity_references(package,shot); reference_ids=[asset.asset_id for asset in continuity_assets]
+        extra_inputs_by_id: dict[str, dict] = {}
+        if extra_references and role in {'start_frame', 'end_frame'}:
+            for extra in extra_references:
+                extra_id = extra.get('asset_id')
+                if not extra_id:
+                    continue
+                package.find_asset(extra_id)
+                extra_inputs_by_id[extra_id] = dict(extra)
+                if extra_id not in reference_ids:
+                    reference_ids.append(extra_id)
         start_id=shot.approved_start_frame_asset_id or shot.frame_plan.start_asset_id; end_id=shot.approved_end_frame_asset_id or shot.frame_plan.end_asset_id
         if shot.frame_plan.chain_from_shot_id:
             if role=='start_frame': raise ValueError(f'Shot {shot_id!r} inherits its start frame from the predecessor; bind that endpoint instead of generating a new start frame.')
@@ -163,7 +204,7 @@ class AnimatorService:
             raise ValueError(f'Shot {shot_id!r} needs an approved start frame before generating its end frame.')
         if role=='end_frame' and start_id and start_id not in reference_ids:
             reference_ids.append(start_id)
-        reference_inputs=_reference_inputs(package,shot,reference_ids,start_id=start_id); boundary_inputs=_boundary_inputs(shot,start_id=start_id,end_id=end_id)
+        reference_inputs=_reference_inputs(package,shot,reference_ids,start_id=start_id,extra_inputs_by_id=extra_inputs_by_id); boundary_inputs=_boundary_inputs(shot,start_id=start_id,end_id=end_id)
         refs=[self._asset_uri(package,a) for a in reference_ids]
         request=MediaRequest(
             kind='video' if role=='video' else 'image',

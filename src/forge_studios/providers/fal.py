@@ -40,16 +40,51 @@ _IMAGE_MODEL_PROFILES = {
     "openai/gpt-image-2": FalImageModelProfile("image_urls", "list", 0),
     "openai/gpt-image-2/edit": FalImageModelProfile("image_urls", "list", 16),
 }
-_FAST_VIDEO_DURATIONS = {6, 8, 10, 12, 14, 16, 18, 20}
-_VIDEO_PROMPT_LIMITS = {
+@dataclass(frozen=True)
+class FalVideoModelProfile:
+    """Provider-specific video capability rules, kept outside EpisodePackage."""
+
+    supported_durations: tuple[int, ...] | None = None
+    max_duration_seconds: int | None = None
+    max_prompt_chars: int | None = None
+    uses_num_frames: bool = False
+
+
+_DEFAULT_VIDEO_PROFILE = FalVideoModelProfile(
+    supported_durations=(6, 8, 10, 12, 14, 16, 18, 20),
+    max_duration_seconds=20,
+)
+_HEYGEN_VIDEO_PROFILE = FalVideoModelProfile(
+    supported_durations=(5, 10, 15),
+    max_duration_seconds=15,
+)
+_DISTILLED_VIDEO_PROFILE = FalVideoModelProfile(uses_num_frames=True)
+_VIDEO_MODEL_PROFILES = {
+    "heygen/heygen-video/image-to-video": _HEYGEN_VIDEO_PROFILE,
     # Fal's validation response for the current LTX fast endpoint reports this cap.
-    "fal-ai/ltx-2.3/image-to-video/fast": 5000,
+    "fal-ai/ltx-2.3/image-to-video/fast": FalVideoModelProfile(
+        supported_durations=(6, 8, 10, 12, 14, 16, 18, 20),
+        max_duration_seconds=20,
+        max_prompt_chars=5000,
+    ),
+    "fal-ai/ltx-2.3-22b/distilled/image-to-video": _DISTILLED_VIDEO_PROFILE,
 }
 
 
 def image_model_profile(model: str) -> FalImageModelProfile:
     """Return known Fal reference rules, defaulting to the common image_urls list."""
     return _IMAGE_MODEL_PROFILES.get(model, _DEFAULT_IMAGE_PROFILE)
+
+
+def video_model_profile(model: str) -> FalVideoModelProfile:
+    """Return known Fal video capability rules without silent duration clamping."""
+    if model in _VIDEO_MODEL_PROFILES:
+        return _VIDEO_MODEL_PROFILES[model]
+    if "/distilled/" in model:
+        return _DISTILLED_VIDEO_PROFILE
+    if "heygen" in model:
+        return _HEYGEN_VIDEO_PROFILE
+    return _DEFAULT_VIDEO_PROFILE
 
 
 def resolve_supported_image_size(model: str, width: int, height: int) -> tuple[int, int]:
@@ -226,11 +261,11 @@ class FalProvider:
                 payload.setdefault('enable_safety_checker', True)
             return
 
+        video_profile = video_model_profile(model)
         prompt = str(payload.get('prompt') or '')
-        max_prompt_chars = _VIDEO_PROMPT_LIMITS.get(model)
-        if max_prompt_chars is not None and len(prompt) > max_prompt_chars:
+        if video_profile.max_prompt_chars is not None and len(prompt) > video_profile.max_prompt_chars:
             raise ValueError(
-                f'Fal model {model!r} accepts prompts up to {max_prompt_chars} characters; '
+                f'Fal model {model!r} accepts prompts up to {video_profile.max_prompt_chars} characters; '
                 f'received {len(prompt)}. Shorten the authored prompt upstream in Forge Worlds.'
             )
 
@@ -245,24 +280,22 @@ class FalProvider:
         duration=float(request.duration_seconds)
         if duration <= 0:
             raise ValueError('requested video duration must be positive')
-        if '/distilled/' in model:
+        if video_profile.uses_num_frames:
             fps=float(payload.get('fps',24))
             if fps <= 0:
                 raise ValueError('video fps must be positive')
             payload['num_frames']=max(1,round(duration*fps))
-        elif 'heygen' in model:
+        elif video_profile.supported_durations is not None:
             rounded=round(duration)
-            # HeyGen image-to-video supports up to 15 seconds in 5s increments: 5, 10, 15
-            payload['duration']=min(rounded, 15) if rounded >= 5 else 5
-        else:
-            rounded=round(duration)
-            if abs(duration-rounded) > 1e-6 or rounded not in _FAST_VIDEO_DURATIONS:
-                allowed=', '.join(str(value) for value in sorted(_FAST_VIDEO_DURATIONS))
+            if abs(duration-rounded) > 1e-6 or rounded not in video_profile.supported_durations:
+                allowed=', '.join(str(value) for value in sorted(video_profile.supported_durations))
                 raise ValueError(
-                    f'Fal LTX fast video supports durations {allowed} seconds; requested {duration:g}. '
-                    'Forge Studios will not silently shorten the shot.'
+                    f'Fal video model {model!r} supports durations {allowed} seconds; requested {duration:g}. '
+                    'Forge Studios will not silently shorten or change the shot duration.'
                 )
             payload['duration']=rounded
+        else:
+            payload['duration']=duration
 
     def _diagnostic_settings(self, *, request: MediaRequest, model: str, payload: dict[str,Any], reference_count: int) -> dict[str,Any]:
         settings: dict[str,Any]={
@@ -293,8 +326,11 @@ class FalProvider:
                 'enable_safety_checker':payload.get('enable_safety_checker','provider-default'),
             })
         else:
+            video_profile=video_model_profile(model)
             settings.update({
-                'max_prompt_chars':_VIDEO_PROMPT_LIMITS.get(model),
+                'max_prompt_chars':video_profile.max_prompt_chars,
+                'supported_durations':list(video_profile.supported_durations) if video_profile.supported_durations is not None else None,
+                'max_duration_seconds':video_profile.max_duration_seconds,
                 'prompt_chars':len(str(payload.get('prompt') or '')),
             })
             settings.update({

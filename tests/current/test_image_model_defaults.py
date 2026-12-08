@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 
 from forge_studios.generation import resolve_generation_profile
-from forge_studios.providers.base import MediaRequest
+from forge_studios.providers.base import MediaRequest, ProviderGenerationError
 from forge_studios.providers.fal import FalProvider
 
 
@@ -42,7 +42,8 @@ def test_normal_is_global_gpt_default_but_cheap_remains_opt_in(monkeypatch):
     assert profile.image.generate_model == "openai/gpt-image-2"
     assert profile.image.edit_model == "openai/gpt-image-2/edit"
     assert (profile.image.width, profile.image.height) == (1920, 1080)
-    assert profile.video.model == "fal-ai/ltx-2.3/image-to-video/fast"
+    assert profile.video.model == "heygen/heygen-video/image-to-video"
+    assert profile.video.resolution == "1080p"
 
     provider = FalProvider()
     assert provider.image_generate_model == profile.image.generate_model
@@ -124,3 +125,84 @@ def test_text_size_default_is_fal_valid_and_edit_target_remains_unchanged():
     assert resolve_supported_image_size("openai/gpt-image-2", 1920, 1080) == (2048, 1152)
     assert resolve_supported_image_size("openai/gpt-image-2", 768, 432) == (768, 432)
     assert resolve_supported_image_size("openai/gpt-image-2/edit", 1920, 1080) == (1920, 1080)
+
+
+def test_normal_video_default_uses_heygen_1080p_and_rejects_unsupported_durations(
+    monkeypatch, tmp_path,
+):
+    import pytest
+
+    from forge_studios.providers.fal import video_model_profile
+
+    monkeypatch.delenv("FORGE_STUDIOS_MODE", raising=False)
+    monkeypatch.delenv("FAL_VIDEO_MODEL", raising=False)
+    profile = video_model_profile("heygen/heygen-video/image-to-video")
+    assert profile.supported_durations == (5, 10, 15)
+    assert profile.max_duration_seconds == 15
+
+    start = tmp_path / "start.png"
+    start.write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    ))
+
+    class VideoRuntime(FakeRuntime):
+        def generate(self, **kwargs):
+            self.requests.append(kwargs)
+            return {
+                "provider": "fal",
+                "model": kwargs["model"],
+                "request_id": f"fake-vid-{len(self.requests)}",
+                "result": {"video": {"url": "file:///tmp/heygen-out.mp4"}},
+            }
+
+    runtime = VideoRuntime()
+    provider = FalProvider(mode="normal", runtime_client=runtime)
+    req_ok = MediaRequest(
+        kind="video", role="video", shot_id="shot-1",
+        prompt="Exact authored motion prompt.",
+        start_frame_asset=str(start),
+        duration_seconds=15,
+    )
+    results = provider.generate(req_ok)
+    assert runtime.requests[0]["model"] == "heygen/heygen-video/image-to-video"
+    assert runtime.requests[0]["arguments"]["duration"] == 15
+    assert runtime.requests[0]["arguments"]["resolution"] == "1080p"
+    assert results[0].metadata["provider_settings"]["max_duration_seconds"] == 15
+
+    for bad_duration in (20, 12, 3):
+        bad_req = MediaRequest(
+            kind="video", role="video", shot_id="shot-bad",
+            prompt="Exact authored motion prompt.",
+            start_frame_asset=str(start),
+            duration_seconds=bad_duration,
+        )
+        with pytest.raises(ProviderGenerationError, match="will not silently shorten or change"):
+            provider.generate(bad_req)
+
+
+def test_ltx_fast_override_keeps_its_duration_and_prompt_char_profile(tmp_path):
+    import pytest
+
+    from forge_studios.providers.fal import video_model_profile
+
+    profile = video_model_profile("fal-ai/ltx-2.3/image-to-video/fast")
+    assert profile.supported_durations == (6, 8, 10, 12, 14, 16, 18, 20)
+    assert profile.max_duration_seconds == 20
+    assert profile.max_prompt_chars == 5000
+
+    start = tmp_path / "start.png"
+    start.write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    ))
+    provider = FalProvider(
+        mode="normal",
+        video_model="fal-ai/ltx-2.3/image-to-video/fast",
+        runtime_client=FakeRuntime(),
+    )
+    with pytest.raises(ProviderGenerationError, match="accepts prompts up to 5000 characters"):
+        provider.generate(MediaRequest(
+            kind="video", role="video", shot_id="too-long",
+            prompt="x" * 5001,
+            start_frame_asset=str(start),
+            duration_seconds=20,
+        ))

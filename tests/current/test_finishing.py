@@ -71,13 +71,43 @@ def test_end_card_resolves_stable_asset_ids_and_builds_zoom(tmp_path):
     profile,manifest,root=_profile(tmp_path)
     spec=resolve_end_card(profile,manifest_path=manifest,asset_root=root)
     assert spec is not None
+    assert spec.layout == 'centered_stack'
     assert spec.main_logo == root/'main.png'
     command=_end_card_command(ffmpeg='ffmpeg',spec=spec,output=tmp_path/'end.mp4')
     filters=command[command.index('-filter_complex')+1]
     assert 'scale=w=' in filters
     assert 'zoompan=z=' in filters and f'/{3*30 - 1}' in filters
-    assert "overlay=x='W-w-51'" in filters
+    assert "overlay=x='(W-w)/2':y='457-h/2'" in filters
     assert 'fade=t=out' in filters
+
+    corner_spec = resolve_end_card(
+        load_finishing_profile(_write_corner_profile(tmp_path)),
+        manifest_path=manifest,
+        asset_root=root,
+    )
+    assert corner_spec is not None
+    corner_filters = _end_card_command(
+        ffmpeg='ffmpeg', spec=corner_spec, output=tmp_path / 'corner.mp4'
+    )
+    corner_chain = corner_filters[corner_filters.index('-filter_complex') + 1]
+    assert "overlay=x='W-w-51'" in corner_chain
+
+
+def _write_corner_profile(tmp_path: Path) -> Path:
+    path = tmp_path / 'show' / 'corner-finishing.yaml'
+    path.write_text('''\
+kind: finishing_profile
+id: corner_finishing
+end_card:
+  enabled: true
+  layout: corner_brand
+  main_logo_asset_id: asset_main
+  secondary_logo_asset_id: asset_small
+  main_width_fraction: 0.58
+  secondary_width_fraction: 0.16
+  margin_fraction: 0.04
+''')
+    return path
 
 
 def test_last_story_segment_can_fade_before_brand_card(tmp_path):
@@ -128,6 +158,69 @@ def test_finishing_profile_from_package_provides_inline_sonilo_description():
     assert compose_music_prompt(profile, 'style') == 'Warm percussive workshop score. No vocals.'
 
 
+def test_finishing_profile_from_package_hydrates_end_card_and_urls(tmp_path):
+    from forge_studios.contracts import AssetRecord, EpisodePackage, Shot
+    from forge_studios.finishing import finishing_profile_from_package
+
+    main_logo = tmp_path / 'show_icon.png'
+    brand_logo = tmp_path / 'studio_logo.png'
+    main_logo.write_bytes(b'png')
+    brand_logo.write_bytes(b'png')
+
+    pkg = EpisodePackage(
+        production_id='s01e02_smolder',
+        episode_id='s01e02_smolder',
+        show_id='forge_born',
+        title='Smolder',
+        arc='Arc',
+        target_duration_seconds=1.0,
+        shots=[Shot(shot_id='s1', duration_seconds=1.0, site_id='site', start_frame_prompt='Still.', video_prompt='Action.')],
+        assets=[
+            AssetRecord(asset_id='asset_show_icon', kind='logo', status='canon', uri=str(main_logo)),
+            AssetRecord(asset_id='asset_brand_logo', kind='logo', status='canon', uri=str(brand_logo)),
+        ],
+        finishing={
+            'end_card': {
+                'enabled': True,
+                'layout': 'centered_stack',
+                'main_logo_asset_id': 'asset_show_icon',
+                'secondary_logo_asset_id': 'asset_brand_logo',
+                'urls': ['agenticforge.studio', 'agenticforgelabs.com'],
+                'copyright_holder': 'AgenticForge Labs',
+                'copyright_year': 2026,
+            }
+        },
+    )
+    profile = finishing_profile_from_package(pkg, tmp_path / 'episode-package.json')
+    assert profile is not None
+    assert profile.end_card is not None
+    assert profile.end_card.urls == ('agenticforge.studio', 'agenticforgelabs.com')
+
+    spec = resolve_end_card(profile, package=pkg)
+    assert spec is not None
+    assert spec.main_logo == main_logo.resolve()
+    assert spec.secondary_logo == brand_logo.resolve()
+    assert spec.episode_label == 'SEASON 1 · EPISODE 2'
+    assert spec.episode_title == 'Smolder'
+    assert spec.resolved_website_text() == 'agenticforge.studio   |   agenticforgelabs.com'
+    assert spec.copyright_text == '© 2026 AgenticForge Labs. All rights reserved.'
+
+    cmd = _end_card_command(ffmpeg='ffmpeg', spec=spec, output=tmp_path / 'card.mp4', width=1280, height=720)
+    filters = cmd[cmd.index('-filter_complex') + 1]
+    assert 'SEASON 1 · EPISODE 2' in filters
+    assert 'Smolder' in filters
+    assert 'agenticforge.studio   |   agenticforgelabs.com' in filters
+    assert '© 2026 AgenticForge Labs. All rights reserved.' in filters
+
+    # Optional secondary_logo=None also builds a valid command
+    pkg.finishing['end_card']['secondary_logo_asset_id'] = None
+    profile_single = finishing_profile_from_package(pkg, tmp_path / 'episode-package.json')
+    spec_single = resolve_end_card(profile_single, package=pkg)
+    assert spec_single is not None and spec_single.secondary_logo is None
+    cmd_single = _end_card_command(ffmpeg='ffmpeg', spec=spec_single, output=tmp_path / 'single.mp4')
+    assert cmd_single[cmd_single.index('-map') + 3] == '2:a:0'
+
+
 @pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='FFmpeg required')
 def test_end_card_renders_episode_metadata_copyright_and_fade_to_black(tmp_path):
     from forge_studios.contracts import EpisodePackage, Shot
@@ -160,6 +253,9 @@ end_card:
   secondary_logo_asset_id: asset_small
   duration_seconds: 2.0
   fade_seconds: 0.4
+  urls:
+    - agenticforge.studio
+    - agenticforgelabs.com
   copyright_holder: AgenticForge Labs
   copyright_year: 2026
 ''')
@@ -177,6 +273,7 @@ assets:
     assert spec is not None
     assert spec.episode_label == 'SEASON 1 · EPISODE 1'
     assert spec.episode_title == 'Awakening'
+    assert spec.resolved_website_text() == 'agenticforge.studio   |   agenticforgelabs.com'
     assert spec.copyright_text == '© 2026 AgenticForge Labs. All rights reserved.'
 
     out = render(pkg, tmp_path / 'with_card.mp4', end_card=spec)
